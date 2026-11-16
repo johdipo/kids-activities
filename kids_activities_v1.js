@@ -1084,17 +1084,17 @@ function parseNumericDate(text, fallbackYear = new Date().getFullYear()) {
   return `${y}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
 }
 
-function parseTime(text) {
+function parseTime(text, date = '') {
   const m = clean(text).match(/(?:^|\D)(\d{1,2})\s*h(?:\s*(\d{2}))?/i);
   if (!m) return null;
   const hour = Number(m[1]);
   if (hour > 23) return null;
-  return `${m[1].padStart(2, '0')}:${(m[2] || '00').padStart(2, '0')}:00+02:00`;
+  return `${m[1].padStart(2, '0')}:${(m[2] || '00').padStart(2, '0')}:00${zurichOffsetForDate(date)}`;
 }
 
 function isoDate(date, timeText = '') {
   if (!date) return null;
-  const time = parseTime(timeText);
+  const time = parseTime(timeText, String(date).slice(0, 10));
   return time ? `${date}T${time}` : date;
 }
 
@@ -1772,7 +1772,7 @@ function laDeriveeDateTime(date, time, isAllDay = false) {
   if (isAllDay || !time) return date;
   const m = String(time).match(/^(\d{1,2}):(\d{2})/);
   if (!m) return date;
-  return `${date}T${m[1].padStart(2, '0')}:${m[2]}:00+02:00`;
+  return `${date}T${m[1].padStart(2, '0')}:${m[2]}:00${zurichOffsetForDate(String(date).slice(0, 10))}`;
 }
 
 function parseLaDeriveeEvent(raw) {
@@ -2243,7 +2243,7 @@ function parseTempsLibreJsonLd(html) {
 function normalizeTempsLibreDateTime(value) {
   if (!value) return null;
   const s = clean(String(value)).replace(' ', 'T');
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return `${s.slice(0, 16)}:00+02:00`;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return `${s.slice(0, 16)}:00${zurichOffsetForDate(s.slice(0, 10))}`;
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
   return null;
 }
@@ -8415,6 +8415,12 @@ async function runFixtureTests() {
   assert.deepStrictEqual(grandsonOccurrences, [{ title: 'Fête familiale', url: 'https://www.grandson.ch/agenda/fete/', date: '2026-06-08' }]);
   const grandsonEvent = parseGrandsonDetail('<main><div class="container"><div class="content">Fête familiale DIMANCHE 14 JUIN 2026 Jeux et buvette pour enfants Organisation Association Grandson Lieu Salle des Quais Rue Basse Horaires 13h-17h Prix Gratuit Contact info@example.ch Retour</div></div></main>', { title: 'Fête familiale', url: 'https://www.grandson.ch/agenda/fete/', date: '2026-06-15' });
   assert.strictEqual(grandsonEvent.startDate, '2026-06-15T13:00:00+02:00');
+  assert.strictEqual(isoDate('2026-12-05', 'Dès 18h30'), '2026-12-05T18:30:00+01:00', 'isoDate should use winter offset in December');
+  assert.strictEqual(isoDate('2026-07-05', 'Dès 18h30'), '2026-07-05T18:30:00+02:00', 'isoDate should use summer offset in July');
+  assert.strictEqual(isoDate('2027-03-27', '20h'), '2027-03-27T20:00:00+01:00', 'isoDate: day before DST switch is still winter');
+  assert.strictEqual(isoDate('2027-03-28', '20h'), '2027-03-28T20:00:00+02:00', 'isoDate: DST switch day is summer');
+  assert.strictEqual(laDeriveeDateTime('2026-12-05', '19:00'), '2026-12-05T19:00:00+01:00', 'La Dérivée winter offset');
+  assert.strictEqual(normalizeTempsLibreDateTime('2026-11-20 18:00:00'), '2026-11-20T18:00:00+01:00', 'TempsLibre winter offset');
   assert.strictEqual(grandsonEvent.priceText, 'Gratuit');
   assert.strictEqual(grandsonEvent.locationName, 'Association Grandson');
   const orbeEvent = parseOrbeEvent({ properties: { id: 32442, title: "T'as où les jeux", starts_at: '2026-06-10T18:30:00+02:00', ends_at: '2026-06-10T23:00:00+02:00', location_details: 'Hessel Espace Culturel, Rue Davall 3, 1350 Orbe', summary: 'Jeux de sociétés à disposition', pricing: '0.-', schedule: 'Dès 18h30', publics: 'Familles', genre_evenement: 'Culture', organizer_name: 'Association Hessel Espace Culturel' } });
@@ -8580,7 +8586,7 @@ async function runFixtureTests() {
   const lePommierEvents = parseLePommierDetail('<main><h1>Puisque c’est comme ça je vais faire un opéra toute seule</h1><p>Informations Auteur / Autrice Claire Diterzi Genre Théâtre Type d\'événement Jeune public Age conseillé Dès 5 ans Durée 45 minutes Made in France Lieu Le Pommier Rue du Pommier 9 2000 Neuchâtel Billetterie Opéra Mode d’emploi (pour toute la famille) Les horaires et tarifs Dimanche 17 janvier 2027 à 10 h 30 Dimanche 17 janvier 2027 à 16 h 00 Jeune public Tarif unique : 15 CHF Abonnement de saison, découverte et jeune public : gratuit Distribution</p></main>', lePommierListings[0]);
   assert.strictEqual(lePommierEvents.length, 2);
   assert.strictEqual(lePommierEvents[0].source, 'lePommier');
-  assert.strictEqual(lePommierEvents[0].startDate, '2027-01-17T10:30:00+02:00');
+  assert.strictEqual(lePommierEvents[0].startDate, '2027-01-17T10:30:00+01:00');
   assert.strictEqual(lePommierEvents[0].ageMin, 5);
   assert(lePommierEvents[0].priceText.includes('15 CHF'), 'Le Pommier fixture should keep tariff evidence');
   assert.strictEqual(avenchesDateToIso('2026/07/02'), '2026-07-02');
