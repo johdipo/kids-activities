@@ -2633,26 +2633,41 @@ async function scrapeEchallens() {
   })).filter(e => e.title && e.startDate && e.url), e => e.id);
 }
 
-function parseEchallensTourismeDateRange(text, fallbackYear = 2026) {
+// Year-less dates ("12 décembre") get the nearest plausible year instead of a hard-coded
+// one: the current year, or the next one when the date is > 60 days in the past.
+function inferYearForDayMonth(month, day, now = new Date()) {
+  const y = now.getUTCFullYear();
+  const candidate = Date.UTC(y, Number(month) - 1, Number(day));
+  return candidate < now.getTime() - 60 * 86400000 ? y + 1 : y;
+}
+
+function parseEchallensTourismeDateRange(text, fallbackYear = null, now = new Date()) {
   const t = clean(text).toLowerCase();
-  const fullRange = t.match(new RegExp('(\\d{1,2})\\s+(' + MONTH_RE + ')\\s+au\\s+(\\d{1,2})\\s+(' + MONTH_RE + ')(?:\\s+(\\d{4}))?', 'i'));
-  if (fullRange) {
-    const year = fullRange[5] || String(fallbackYear);
-    return {
-      startDate: `${year}-${MONTHS[fullRange[2]]}-${fullRange[1].padStart(2, '0')}`,
-      endDate: `${year}-${MONTHS[fullRange[4]]}-${fullRange[3].padStart(2, '0')}`
-    };
+  const D = '(\\d{1,2})(?:er)?';
+  const M = '(' + MONTH_RE + ')\\.?';
+  const iso = (y, m, d) => `${y}-${m}-${String(d).padStart(2, '0')}`;
+  // "Du 31 décembre 2026 au 1 janvier 2027", "Du 20 au 22 novembre 2026", "du 2 octobre 2025 au 31 décembre 2027"
+  const range = t.match(new RegExp(`${D}\\s*(?:${M})?\\s*(\\d{4})?\\s+au\\s+${D}\\s+${M}(?:\\s+(\\d{4}))?`, 'i'));
+  if (range) {
+    const endMonth = MONTHS[range[5].toLowerCase()];
+    const startMonth = range[2] ? MONTHS[range[2].toLowerCase()] : endMonth;
+    const endYear = Number(range[6] || fallbackYear || inferYearForDayMonth(endMonth, range[4], now));
+    const startYear = range[3] ? Number(range[3]) : (Number(startMonth) > Number(endMonth) ? endYear - 1 : endYear);
+    return { startDate: iso(startYear, startMonth, range[1]), endDate: iso(endYear, endMonth, range[4]) };
   }
-  const sameMonthRange = t.match(new RegExp('(\\d{1,2})\\s+au\\s+(\\d{1,2})\\s+(' + MONTH_RE + ')(?:\\s+(\\d{4}))?', 'i'));
-  if (sameMonthRange) {
-    const year = sameMonthRange[4] || String(fallbackYear);
-    return {
-      startDate: `${year}-${MONTHS[sameMonthRange[3]]}-${sameMonthRange[1].padStart(2, '0')}`,
-      endDate: `${year}-${MONTHS[sameMonthRange[3]]}-${sameMonthRange[2].padStart(2, '0')}`
-    };
+  // Two complete dates glued together by the card markup: "19 février 202720 février 2027"
+  const full = [...t.matchAll(new RegExp(`${D}\\s+${M}\\s+(\\d{4})`, 'gi'))];
+  if (full.length >= 2) {
+    const [x, y] = full;
+    const start = iso(x[3], MONTHS[x[2].toLowerCase()], x[1]);
+    const end = iso(y[3], MONTHS[y[2].toLowerCase()], y[1]);
+    return end > start ? { startDate: start, endDate: end } : { startDate: start, endDate: null };
   }
-  const single = parseFrenchDate(t, fallbackYear);
-  return { startDate: single, endDate: null };
+  const single = t.match(new RegExp(`${D}\\s+${M}(?:\\s+(\\d{4}))?`, 'i'));
+  if (!single) return { startDate: null, endDate: null };
+  const month = MONTHS[single[2].toLowerCase()];
+  const year = single[3] || fallbackYear || inferYearForDayMonth(month, single[1], now);
+  return { startDate: iso(year, month, single[1]), endDate: null };
 }
 
 function echallensTourismePageUrl(page = 1) {
@@ -2668,7 +2683,7 @@ function extractEchallensTourismeListings(html, pageUrl = SOURCES.echallensTouri
     const title = clean($el.find('h3').first().text());
     const dateText = clean($el.find('.date_event').first().text());
     const placeText = clean($el.find('.lieu_event').first().text());
-    const { startDate, endDate } = parseEchallensTourismeDateRange(dateText, 2026);
+    const { startDate, endDate } = parseEchallensTourismeDateRange(dateText);
     const postId = (($el.attr('class') || '').match(/wpgb-post-(\d+)/) || [])[1] || '';
     if (title && url && startDate) listings.push({ title, url, dateText, startDate, endDate, placeText, postId });
   });
@@ -2680,7 +2695,7 @@ function parseEchallensTourismeDetail(html, listing = {}) {
   const $details = $('.event-details.details').first();
   const title = clean($details.find('h2').first().text() || listing.title || $('title').text().replace(/- Echallens.*/i, ''));
   const dateText = clean($details.find('h4').first().text() || listing.dateText || '');
-  const range = parseEchallensTourismeDateRange(dateText, 2026);
+  const range = parseEchallensTourismeDateRange(dateText);
   const description = clean($details.find('.description').text() || 'Événement régional relayé par Echallens Région Tourisme.');
   const contactLines = [];
   $details.find('.contact-infos p').each((_, p) => { const v = clean($(p).text()); if (v) contactLines.push(v); });
@@ -8700,6 +8715,21 @@ async function runFixtureTests() {
   assert.strictEqual(etListings[0].startDate, '2026-05-27');
   assert.strictEqual(etListings[0].endDate, '2026-06-26');
   const etEvent = parseEchallensTourismeDetail('<body class="public-cible-tout-public public-cible-famille type-devenement-fete-et-festival"><div class="event-details details"><h2>La Halte Estivale</h2><h4>27 mai au 26 juin 2026</h4><div class="description"><p>Concerts, animations et stands gourmands.</p></div><div class="contact-infos"><p>Place de la Gare, 1040 Echallens</p></div><div class="cta-evenements"><a href="https://www.echallens.ch/vivre-a-echallens/manifestations/halte-estivale.html">Site web</a></div></div></body>', etListings[0]);
+  {
+    const r = (t, now = new Date('2026-11-23T00:00:00Z')) => parseEchallensTourismeDateRange(t, null, now);
+    assert.deepStrictEqual(r('Du 2 octobre 2025 au 31 décembre 2027'), { startDate: '2025-10-02', endDate: '2027-12-31' }, 'Echallens Tourisme multi-year range must not match "25 au 31"');
+    assert.deepStrictEqual(r('Du 31 décembre 2026 au 1 janvier 2027'), { startDate: '2026-12-31', endDate: '2027-01-01' }, 'Echallens Tourisme cross-year range');
+    assert.deepStrictEqual(r('Du 20 au 22 novembre 2026'), { startDate: '2026-11-20', endDate: '2026-11-22' });
+    assert.deepStrictEqual(r('Du 14 novembre au 6 décembre 2026'), { startDate: '2026-11-14', endDate: '2026-12-06' });
+    assert.deepStrictEqual(r('Du 20 décembre au 3 janvier 2027'), { startDate: '2026-12-20', endDate: '2027-01-03' }, 'start month after end month → previous year');
+    assert.deepStrictEqual(r('19 février 202720 février 2027'), { startDate: '2027-02-19', endDate: '2027-02-20' }, 'glued full dates');
+    assert.deepStrictEqual(r('14 novembre 2026'), { startDate: '2026-11-14', endDate: null });
+    assert.deepStrictEqual(r('1er mars 2027'), { startDate: '2027-03-01', endDate: null });
+    assert.deepStrictEqual(r('15 janvier'), { startDate: '2027-01-15', endDate: null }, 'year-less date rolls to next year (no hard-coded 2026)');
+    assert.deepStrictEqual(r('15 janvier', new Date('2027-01-05T00:00:00Z')), { startDate: '2027-01-15', endDate: null });
+    assert.deepStrictEqual(r('Du 5 au 7 février', new Date('2026-11-23T00:00:00Z')), { startDate: '2027-02-05', endDate: '2027-02-07' });
+    assert.deepStrictEqual(r('rien'), { startDate: null, endDate: null });
+  }
   assert.strictEqual(etEvent.source, 'echallensTourisme');
   assert.strictEqual(etEvent.city, 'Echallens');
   assert(/famille/.test(etEvent.ageText), 'Echallens Tourisme fixture should preserve family/public evidence');
@@ -10460,4 +10490,4 @@ if (require.main === module) {
   main().catch(err => { console.error(err); process.exit(1); });
 }
 
-module.exports = { parseFrenchDate, parseInfomaniakDateRange, normalizeEvent, rejectionReason, scoreEvent, scoreEventStage1, listingView, isDataPoor, isEnrichableUrl, extractDetailFields, mergeEnrichment, selectPromising, enrichPromisingCandidates, TWO_STAGE_CONFIG, telegramSummary, eventReviewQueue, shortlistedRecommendations, isEvergreenEvent, isFridayEveningEvent, windowFriday, nextWeekendWindow, DIGEST_SIZE, TASTE_CONFIG, eventSignature, tasteSignals, applyTasteCuration, loadShownState, shownSignaturesWithin, recordShownEvents, loadTasteFeedback, feedbackAdjustment, SHOWN_STATE_FILE, TASTE_FEEDBACK_FILE, canonicalRecommendationPool, loadManualJohanEvents, loadPrioritizedSourceCandidates, extractGrandsonCalendarOccurrences, parseGrandsonDetail, scrapeGrandson, scrapeYverdon, buildGeocityEvent, parseEmoiEvent, scrapeEmoi, yverdonVilleEventUrl, scrapeYverdonVille, scrapeInfomaniakYverdon, extractAgendaChProfiles, scrapeAgendaCh, extractLaDeriveeApiToken, parseLaDeriveeEvent, scrapeLaDerivee, parseOrbeEvent, scrapeOrbe, extractVallorbeListings, parseVallorbeDetail, parseVallorbeConditions, parseVallorbeStructured, vallorbeFallbackEvent, parseVallorbeEndTime, parseVallorbeDateTime, scrapeVallorbe, extractSainteCroixListings, parseSainteCroixDetail, parseSainteCroixDateTime, sainteCroixFallbackEvent, iwebRangeUrl, fetchDetailsBatched, scrapeSainteCroix, parseChampventDateRanges, extractChampventNewsListings, extractChampventManifestationRows, parseChampventNewsDetail, scrapeChampvent, extractEchallensListings, parseEchallensDetail, scrapeEchallens, extractEchallensTourismeListings, parseEchallensTourismeDetail, fetchEchallensTourismeDetails, scrapeEchallensTourisme, extractTempsLibreListings, parseTempsLibreDetail, scrapeTempsLibre, extractTheatreDuPassageFamilyListings, parseTheatreDuPassageDetail, scrapeTheatreDuPassage, extractTheatreBennoBessonListings, scrapeTheatreBennoBesson, parseEchandoleDateText, extractEchandoleListings, parseEchandoleDetail, scrapeEchandole, extractLeProgrammeVaudListings, parseLeProgrammeVaudDetail, scrapeLeProgrammeVaudKids, extractNeuchatelVilleListings, parseNeuchatelVilleDetail, scrapeNeuchatelVille, extractLePommierListings, parseLePommierDetail, scrapeLePommier, avenchesDateToIso, parseAvenchesEvent, scrapeAvenches, parseValleeDeJouxEvent, scrapeValleeDeJoux, parseFribourgHoraire, fribourgCity, parseFribourgDetail, scrapeFribourgTerroir, parsePayerneDateSentence, extractPayerneCards, scrapePayerne, parseVullyListingDate, extractVullyListings, assignVullyYears, scrapeVully, murtenMoratEventUrl, parseMurtenDetailTime, extractMurtenListings, parseMurtenDetail, scrapeMurtenMorat, chavornayEventUrl, parseChavornayDetailTime, extractChavornayListings, parseChavornayDetail, scrapeChavornay, parseLaSaugeDateLine, extractLaSaugeListings, assignLaSaugeYears, scrapeLaSauge, parseParcJuraVaudoisDate, parseParcJuraVaudoisTime, extractParcJuraVaudoisListings, assignParcJuraVaudoisYears, parseParcJuraVaudoisDetail, scrapeParcJuraVaudois, champPittetIsoDate, extractChampPittetListings, parseChampPittetDetail, scrapeChampPittet, ovvInferYear, ovvCityFromAddress, ovvEventId, extractOvvListings, ovvUtcToZurichIso, parseOvvDetail, ovvPrice, ovvEventFromListing, scrapeOvv, parseBuskersEditions, scrapeBuskers, parseNeuchatelStreetFoodInfo, scrapeNeuchatelStreetFood, castrumUtcToZurichIso, extractCastrumListings, castrumEventFromRow, scrapeCastrum, parseMaisonAilleursSlugDate, maisonAilleursLead, maisonAilleursTime, maisonAilleursAgeText, maisonAilleursPrice, maisonAilleursEventFromRecord, scrapeMaisonAilleurs, lateniumLead, lateniumTime, lateniumPrice, lateniumAgeText, lateniumEventFromRecord, scrapeLatenium, haversineKm, extractJ3lFeatures, j3lScopedRows, j3lIsoDate, j3lEventFromRow, scrapeJ3l, parseGrandsonChateauDates, parseGrandsonChateauTime, extractGrandsonChateauListings, parseGrandsonChateauDetail, grandsonChateauEventsFromListing, scrapeGrandsonChateau, parseMuseeYverdonDate, extractMuseeYverdonListings, parseMuseeYverdonDetail, museeYverdonEventsFromListing, scrapeMuseeYverdon, parseBibliothequeYverdonTitleDate, extractBibliothequeYverdonListings, parseBibliothequeYverdonDetail, bibliothequeYverdonEventFromListing, scrapeBibliothequeYverdon, extractSunsetJazzDays, sunsetJazzEventFromDay, scrapeSunsetJazz, laSarrazDayFromDetails, laSarrazPrice, parseLaSarrazEvent, scrapeChateauLaSarraz, parsePomyEvent, scrapePomy, parseChamblonEvent, scrapeChamblon, parseMathodEvent, scrapeMathod, extractCossonayListings, cossonaySummaryTimes, parseJEventsDetail, parseCossonayDetail, scrapeCossonay, scrapeJEventsCommune, parseFontainesDetail, scrapeFontaines, parseEventonJsonLdDate, valDeTraversCity, extractValDeTraversListings, valDeTraversEventFromRow, fetchValDeTraversTypes, scrapeValDeTravers, vaudfamilleDateParam, parseVaudfamilleLastPage, extractVaudfamilleListings, vaudfamilleEventFromListing, scrapeVaudfamille, cacyInferYear, parseCacyDateLine, extractCacyListings, parseCacyDetail, cacyEventFromListing, scrapeCacy, laMariveDateToIso, extractLaMariveListings, parseLaMariveDetail, laMariveEventFromListing, scrapeLaMarive, vaudTourismeMapIndex, parseVaudEventCards, collapseDateRuns, vaudTourismeCity, vaudTourismeEventsFromGroup, scrapeVaudTourisme, parseTerreNatureDateRange, terreNatureLocation, terreNatureWithinScope, terreNaturePractical, extractTerreNatureDetailFields, terreNatureEventFromDetail, scrapeTerreNature, isAdultAlcoholFocused, parseNeuchatelVinsTerroirDate, neuchatelVinsTerroirPlace, neuchatelVinsTerroirPractical, extractNeuchatelVinsTerroirCards, neuchatelVinsTerroirEventFromCard, scrapeNeuchatelVinsTerroir, parseLanterneDate, parseLanterneMagiqueClub, parsePetiteLanterne, lanterneMagiqueEvents, petiteLanterneEvents, scrapeLanterneMagique, parseQuicksiteDateHolder, quicksiteWindowQuery, extractQuicksiteListings, parseQuicksiteMeta, parseQuicksiteDetail, lucensEventFromListing, scrapeLucens };
+module.exports = { parseFrenchDate, parseInfomaniakDateRange, normalizeEvent, rejectionReason, scoreEvent, scoreEventStage1, listingView, isDataPoor, isEnrichableUrl, extractDetailFields, mergeEnrichment, selectPromising, enrichPromisingCandidates, TWO_STAGE_CONFIG, telegramSummary, eventReviewQueue, shortlistedRecommendations, isEvergreenEvent, isFridayEveningEvent, windowFriday, nextWeekendWindow, DIGEST_SIZE, TASTE_CONFIG, eventSignature, tasteSignals, applyTasteCuration, loadShownState, shownSignaturesWithin, recordShownEvents, loadTasteFeedback, feedbackAdjustment, SHOWN_STATE_FILE, TASTE_FEEDBACK_FILE, canonicalRecommendationPool, loadManualJohanEvents, loadPrioritizedSourceCandidates, extractGrandsonCalendarOccurrences, parseGrandsonDetail, scrapeGrandson, scrapeYverdon, buildGeocityEvent, parseEmoiEvent, scrapeEmoi, yverdonVilleEventUrl, scrapeYverdonVille, scrapeInfomaniakYverdon, extractAgendaChProfiles, scrapeAgendaCh, extractLaDeriveeApiToken, parseLaDeriveeEvent, scrapeLaDerivee, parseOrbeEvent, scrapeOrbe, extractVallorbeListings, parseVallorbeDetail, parseVallorbeConditions, parseVallorbeStructured, vallorbeFallbackEvent, parseVallorbeEndTime, parseVallorbeDateTime, scrapeVallorbe, extractSainteCroixListings, parseSainteCroixDetail, parseSainteCroixDateTime, sainteCroixFallbackEvent, iwebRangeUrl, fetchDetailsBatched, scrapeSainteCroix, parseChampventDateRanges, extractChampventNewsListings, extractChampventManifestationRows, parseChampventNewsDetail, scrapeChampvent, extractEchallensListings, parseEchallensDetail, scrapeEchallens, extractEchallensTourismeListings, parseEchallensTourismeDateRange, inferYearForDayMonth, parseEchallensTourismeDetail, fetchEchallensTourismeDetails, scrapeEchallensTourisme, extractTempsLibreListings, parseTempsLibreDetail, scrapeTempsLibre, extractTheatreDuPassageFamilyListings, parseTheatreDuPassageDetail, scrapeTheatreDuPassage, extractTheatreBennoBessonListings, scrapeTheatreBennoBesson, parseEchandoleDateText, extractEchandoleListings, parseEchandoleDetail, scrapeEchandole, extractLeProgrammeVaudListings, parseLeProgrammeVaudDetail, scrapeLeProgrammeVaudKids, extractNeuchatelVilleListings, parseNeuchatelVilleDetail, scrapeNeuchatelVille, extractLePommierListings, parseLePommierDetail, scrapeLePommier, avenchesDateToIso, parseAvenchesEvent, scrapeAvenches, parseValleeDeJouxEvent, scrapeValleeDeJoux, parseFribourgHoraire, fribourgCity, parseFribourgDetail, scrapeFribourgTerroir, parsePayerneDateSentence, extractPayerneCards, scrapePayerne, parseVullyListingDate, extractVullyListings, assignVullyYears, scrapeVully, murtenMoratEventUrl, parseMurtenDetailTime, extractMurtenListings, parseMurtenDetail, scrapeMurtenMorat, chavornayEventUrl, parseChavornayDetailTime, extractChavornayListings, parseChavornayDetail, scrapeChavornay, parseLaSaugeDateLine, extractLaSaugeListings, assignLaSaugeYears, scrapeLaSauge, parseParcJuraVaudoisDate, parseParcJuraVaudoisTime, extractParcJuraVaudoisListings, assignParcJuraVaudoisYears, parseParcJuraVaudoisDetail, scrapeParcJuraVaudois, champPittetIsoDate, extractChampPittetListings, parseChampPittetDetail, scrapeChampPittet, ovvInferYear, ovvCityFromAddress, ovvEventId, extractOvvListings, ovvUtcToZurichIso, parseOvvDetail, ovvPrice, ovvEventFromListing, scrapeOvv, parseBuskersEditions, scrapeBuskers, parseNeuchatelStreetFoodInfo, scrapeNeuchatelStreetFood, castrumUtcToZurichIso, extractCastrumListings, castrumEventFromRow, scrapeCastrum, parseMaisonAilleursSlugDate, maisonAilleursLead, maisonAilleursTime, maisonAilleursAgeText, maisonAilleursPrice, maisonAilleursEventFromRecord, scrapeMaisonAilleurs, lateniumLead, lateniumTime, lateniumPrice, lateniumAgeText, lateniumEventFromRecord, scrapeLatenium, haversineKm, extractJ3lFeatures, j3lScopedRows, j3lIsoDate, j3lEventFromRow, scrapeJ3l, parseGrandsonChateauDates, parseGrandsonChateauTime, extractGrandsonChateauListings, parseGrandsonChateauDetail, grandsonChateauEventsFromListing, scrapeGrandsonChateau, parseMuseeYverdonDate, extractMuseeYverdonListings, parseMuseeYverdonDetail, museeYverdonEventsFromListing, scrapeMuseeYverdon, parseBibliothequeYverdonTitleDate, extractBibliothequeYverdonListings, parseBibliothequeYverdonDetail, bibliothequeYverdonEventFromListing, scrapeBibliothequeYverdon, extractSunsetJazzDays, sunsetJazzEventFromDay, scrapeSunsetJazz, laSarrazDayFromDetails, laSarrazPrice, parseLaSarrazEvent, scrapeChateauLaSarraz, parsePomyEvent, scrapePomy, parseChamblonEvent, scrapeChamblon, parseMathodEvent, scrapeMathod, extractCossonayListings, cossonaySummaryTimes, parseJEventsDetail, parseCossonayDetail, scrapeCossonay, scrapeJEventsCommune, parseFontainesDetail, scrapeFontaines, parseEventonJsonLdDate, valDeTraversCity, extractValDeTraversListings, valDeTraversEventFromRow, fetchValDeTraversTypes, scrapeValDeTravers, vaudfamilleDateParam, parseVaudfamilleLastPage, extractVaudfamilleListings, vaudfamilleEventFromListing, scrapeVaudfamille, cacyInferYear, parseCacyDateLine, extractCacyListings, parseCacyDetail, cacyEventFromListing, scrapeCacy, laMariveDateToIso, extractLaMariveListings, parseLaMariveDetail, laMariveEventFromListing, scrapeLaMarive, vaudTourismeMapIndex, parseVaudEventCards, collapseDateRuns, vaudTourismeCity, vaudTourismeEventsFromGroup, scrapeVaudTourisme, parseTerreNatureDateRange, terreNatureLocation, terreNatureWithinScope, terreNaturePractical, extractTerreNatureDetailFields, terreNatureEventFromDetail, scrapeTerreNature, isAdultAlcoholFocused, parseNeuchatelVinsTerroirDate, neuchatelVinsTerroirPlace, neuchatelVinsTerroirPractical, extractNeuchatelVinsTerroirCards, neuchatelVinsTerroirEventFromCard, scrapeNeuchatelVinsTerroir, parseLanterneDate, parseLanterneMagiqueClub, parsePetiteLanterne, lanterneMagiqueEvents, petiteLanterneEvents, scrapeLanterneMagique, parseQuicksiteDateHolder, quicksiteWindowQuery, extractQuicksiteListings, parseQuicksiteMeta, parseQuicksiteDetail, lucensEventFromListing, scrapeLucens };
