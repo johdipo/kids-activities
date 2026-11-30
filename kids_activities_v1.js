@@ -852,6 +852,26 @@ const SOURCES = {
     baseUrl: 'https://www.lucens.ch',
     kind: 'quicksite-commune-agenda-lucens'
   },
+  explorit: {
+    // EXPLORiT — centre de loisirs et de découvertes pour enfants d'Yverdon-les-Bains (Y-Parc,
+    // Avenue des Découvertes 1, ~0 km) : Kindercity (jeux 0-8 ans), Sciencity, Cinestudio (5
+    // salles), Kids Club (camps de vacances 4-12 ans), La Fabrica STEAM, restaurants, marchés
+    // de Noël/Nouvel An familiaux. Fit très fort pour Lennon (4 ans) et Andy : les camps de
+    // vacances (relâches / Pâques / été / automne, CHF 95.–/jour) et les fêtes familiales n'étaient
+    // relayés par aucune autre source (seul le marché de Noël ressortait via `yverdon`).
+    // Site WordPress + billetterie **Ticketack** (robots.txt `Allow: /`). Deux pages :
+    // (1) `/evenements-a-explorit/` → cartes `.tkt_program_event` (chaque carte est rendue
+    // plusieurs fois pour les carrousels → dédup par URL `/events/<slug>/`) avec `.date`
+    // (« Le 13 décembre 2026 10:00 », « Du 3 décembre 2026 20:30 » = première séance d'une série),
+    // `.title`, `.free-text-1 .text`; la fiche détail `/events/<slug>/` porte `.synopsis .text`
+    // (programme, « de 10h à 18h », tarifs). (2) `/kidsclub/camps-vacances-yverdon/` → texte libre
+    // « Dates des camps : Relâches : du lundi 8 au 12 février 2027 Pâques : … Eté : … Automne : … »,
+    // prix par jour / semaine, horaires, âge 4-12 ans → un événement multi-jours par période.
+    // Les événements adultes (Ladies Night, humour) restent dans la source : le scoring tranche.
+    url: 'https://explorit.ch/evenements-a-explorit/',
+    campsUrl: 'https://explorit.ch/kidsclub/camps-vacances-yverdon/',
+    kind: 'ticketack-family-leisure-centre-yverdon'
+  },
   lanterneMagique: {
     // La Lanterne Magique (club d'Yverdon, enfants 6-12 ans) + La Petite Lanterne (4-6 ans) —
     // ciné-clubs pour enfants au Cinéma Bel-Air (Place Bel-Air 6, Yverdon, ~0 km). DEMANDE
@@ -8440,6 +8460,198 @@ async function scrapeLucens(today = new Date()) {
   return { events: uniqBy(events, e => e.id), note: [`${listings.length} fiches, ${events.length} à venir`, ...notes].join(' ; ') };
 }
 
+// ---------------------------------------------------------------------------
+// EXPLORiT — centre de loisirs / sciences pour enfants (Y-Parc, Yverdon-les-Bains)
+// ---------------------------------------------------------------------------
+const EXPLORIT_VENUE = 'EXPLORiT (Kindercity / Sciencity / Cinestudio)';
+const EXPLORIT_ADDRESS = 'EXPLORiT, Y-Parc, Avenue des Découvertes 1, 1400 Yverdon-les-Bains';
+
+function exploritIsoDate(day, monthName, year) {
+  const month = MONTHS[String(monthName || '').toLowerCase().replace(/\.$/, '')];
+  if (!month || !year) return null;
+  return `${year}-${month}-${String(day).padStart(2, '0')}`;
+}
+
+// Parse the Ticketack card date line, e.g. « Le 13 décembre 2026 10:00 »,
+// « Du 3 décembre 2026 20:30 » (first session of a series) or
+// « Du 3 au 5 décembre 2026 20:30 ». Returns { startDate, endDate } (DST-aware ISO).
+function parseExploritDateLine(line) {
+  const t = clean(line);
+  const timeM = t.match(/(\d{1,2})\s*[:h]\s*(\d{2})/);
+  const time = timeM ? `${timeM[1]}:${timeM[2]}` : '';
+  const range = t.match(new RegExp(`du\\s+(\\d{1,2})(?:er)?\\s*(${MONTH_RE})?\\.?\\s*(\\d{4})?\\s+au\\s+(\\d{1,2})(?:er)?\\s+(${MONTH_RE})\\.?\\s+(\\d{4})`, 'i'));
+  if (range) {
+    const endYear = range[6];
+    const startMonth = range[2] || range[5];
+    let startYear = range[3] || endYear;
+    if (!range[3] && MONTHS[startMonth.toLowerCase()] > MONTHS[range[5].toLowerCase()]) startYear = String(Number(endYear) - 1);
+    const s = exploritIsoDate(range[1], startMonth, startYear);
+    const e = exploritIsoDate(range[4], range[5], endYear);
+    if (s && e) return { startDate: isoDateZurich(s, time), endDate: e === s ? null : e };
+  }
+  const single = t.match(new RegExp(`(\\d{1,2})(?:er)?\\s+(${MONTH_RE})\\.?\\s+(\\d{4})`, 'i'));
+  if (!single) return null;
+  const d = exploritIsoDate(single[1], single[2], single[3]);
+  return d ? { startDate: isoDateZurich(d, time), endDate: null } : null;
+}
+
+// Listing: Ticketack cards `.tkt_program_event` (the page renders each card several times
+// for the responsive carousels, so dedupe by detail URL).
+function extractExploritListings(html) {
+  const $ = cheerio.load(html);
+  const items = [];
+  $('.tkt_program_event').each((_, el) => {
+    const $c = $(el);
+    const url = ($c.find('a.link[href*="/events/"]').attr('href') || $c.find('a[href*="/events/"]').attr('href') || '').split('#')[0];
+    const title = clean($c.find('.title').first().text());
+    const dateLine = clean($c.find('.date').first().text());
+    const teaser = clean($c.find('.free-text-1 .text').first().text());
+    if (!url || !title || !dateLine) return;
+    items.push({ url, title, dateLine, teaser, kind: clean($c.attr('data-type') || '') });
+  });
+  return uniqBy(items, x => x.url);
+}
+
+// Detail page: `.synopsis .text` carries the full description (times, programme, tarifs).
+function parseExploritDetail(html) {
+  const $ = cheerio.load(html);
+  // Block elements are glued together by .text() (« discrétion.Espace enfants ») → add spaces.
+  $('.synopsis br').replaceWith(' ');
+  $('.synopsis p, .synopsis li, .synopsis div, .synopsis h1, .synopsis h2, .synopsis h3, .synopsis h4').each((_, el) => { $(el).append(' '); });
+  const description = clean($('.synopsis .text').first().text() || $('.synopsis').first().text());
+  let priceText = '';
+  const tarifs = description.match(/Tarifs?\s*:\s*([^.]{3,160}?)(?=\s+(?:Conditions|Menu|Animations)|\.\s|$)/i);
+  if (tarifs) priceText = clean(tarifs[1]);
+  else if (/entr[ée]e libre|gratuit(?!\s+en dessous)/i.test(description)) priceText = 'Gratuit';
+  const range = description.match(/de\s+(\d{1,2})\s*h\s*(\d{2})?\s+[àa]\s+(\d{1,2})\s*h\s*(\d{2})?/i);
+  const endTime = range ? `${range[3]}:${range[4] || '00'}` : '';
+  const startTime = range ? `${range[1]}:${range[2] || '00'}` : '';
+  return { description, priceText, startTime, endTime };
+}
+
+function exploritEventFromListing(l, detail = {}) {
+  const parsed = parseExploritDateLine(l.dateLine) || {};
+  let startDate = parsed.startDate || null;
+  let endDate = parsed.endDate || null;
+  // « de 10h à 18h » : the card shows the opening time only; add the closing time when the
+  // description announces a same-day range starting at the card's hour.
+  if (startDate && !endDate && detail.endTime && /T/.test(startDate)) {
+    const startHour = Number(startDate.slice(11, 13));
+    if (startHour === Number((detail.startTime || '').split(':')[0])) endDate = isoDateZurich(startDate.slice(0, 10), detail.endTime);
+  }
+  const desc = clean(detail.description || l.teaser || l.title);
+  const hay = `${l.title} ${l.teaser} ${desc}`;
+  const kidsHint = /famille|enfant|kindercity|junior|jeune public/i.test(hay);
+  const age = parseAge('', kidsHint ? `${hay} famille` : hay);
+  return normalizeEvent({
+    source: 'explorit',
+    title: l.title,
+    startDate,
+    endDate,
+    locationName: EXPLORIT_VENUE,
+    locationText: EXPLORIT_ADDRESS,
+    city: 'Yverdon-les-Bains',
+    url: l.url,
+    description: desc,
+    ageText: age.ageText,
+    priceText: detail.priceText || '',
+    tags: inferTags(`${hay} explorit yverdon-les-bains centre de loisirs${kidsHint ? ' famille enfants' : ''}`),
+    sourceProvenance: `EXPLORiT Yverdon — événements (Ticketack): ${l.url}`,
+    officialSources: uniqBy([l.url, SOURCES.explorit.url], x => x),
+    evidence: clean([l.dateLine, detail.priceText, desc].filter(Boolean).join(' | ')).slice(0, 1200)
+  });
+}
+
+// Camps de vacances du Kids Club (4–12 ans) : la page publie, en texte libre, les périodes
+// de l'année (« Relâches : du lundi 8 au 12 février 2027 », « Pâques : du lundi 29 mars au
+// vendredi 9 avril 2027 », « Eté : … », « Automne : … »), les prix et les horaires.
+const WEEKDAY_RE = '(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)';
+function parseExploritCampPeriods(text) {
+  const t = clean(text);
+  const section = (t.match(/Dates des camps\s*:?([\s\S]*?)(?:Dates du prochain camp|Prix\s*:)/i) || [])[1] || '';
+  const periods = [];
+  const re = new RegExp(`([A-Za-zÀ-ÿ'’ ]{2,20}?)\\s*:\\s*du\\s+(?:${WEEKDAY_RE}\\s+)?(\\d{1,2})(?:er)?\\s*(${MONTH_RE})?\\s+au\\s+(?:${WEEKDAY_RE}\\s+)?(\\d{1,2})(?:er)?\\s+(${MONTH_RE})\\s+(\\d{4})`, 'gi');
+  let m;
+  while ((m = re.exec(section))) {
+    const endYear = m[6];
+    const startMonth = m[3] || m[5];
+    const startYear = MONTHS[startMonth.toLowerCase()] > MONTHS[m[5].toLowerCase()] ? String(Number(endYear) - 1) : endYear;
+    const startDate = exploritIsoDate(m[2], startMonth, startYear);
+    const endDate = exploritIsoDate(m[4], m[5], endYear);
+    if (!startDate || !endDate) continue;
+    const label = clean(m[1]).replace(/^(?:et|puis)\s+/i, '').replace(/^Rel[âa]ches?$/i, 'Relâches scolaires').replace(/^Et[ée]$/i, 'Été');
+    periods.push({ label, startDate, endDate });
+  }
+  const nextM = t.match(/Dates du prochain camp\s*:?\s*du\s+(?:\w+\s+)?(\d{1,2})/i);
+  const priceDay = (t.match(/(\d{2,3})\.?-?\s*par jour/i) || [])[1];
+  const priceWeek = (t.match(/(\d{2,3})\.?-?\s*pour la semaine compl[èe]te/i) || [])[1];
+  const sibling = (t.match(/(\d{1,2})\s*%\s*de r[ée]duction pour la fra[tn]erie/i) || [])[1];
+  const ageM = t.match(/enfants de\s+(\d{1,2})\s*[àa]\s*(\d{1,2})\s*ans/i);
+  const hoursM = t.match(/Accueil entre\s+(\d{1,2}h\d{0,2})\s+et\s+(\d{1,2}h\d{0,2})\s+D[ée]part entre\s+(\d{1,2}h\d{0,2})\s+[àa]\s+(\d{1,2}h\d{0,2})/i);
+  return {
+    periods,
+    price: priceDay ? `CHF ${priceDay}.–/jour${priceWeek ? ` · CHF ${priceWeek}.– la semaine (5 jours)` : ''}${sibling ? ` · −${sibling} % fratrie` : ''}` : '',
+    ageMin: ageM ? Number(ageM[1]) : 4,
+    ageMax: ageM ? Number(ageM[2]) : 12,
+    hours: hoursM ? `accueil ${hoursM[1]}–${hoursM[2]}, départ ${hoursM[3]}–${hoursM[4]}` : '',
+    nextCampStartDay: nextM ? Number(nextM[1]) : null
+  };
+}
+
+function exploritCampEvents(info, campUrl, today = new Date()) {
+  const todayIso = today.toISOString().slice(0, 10);
+  return info.periods
+    .filter(p => p.endDate >= todayIso)
+    .map((p) => {
+      const title = `Camp de vacances EXPLORiT Kids Club — ${p.label} ${p.startDate.slice(0, 4)}`;
+      const desc = `Camp de vacances pour enfants de ${info.ageMin} à ${info.ageMax} ans à EXPLORiT (Y-Parc, Yverdon-les-Bains) : activités encadrées, ateliers créatifs, jeux, film au cinéma, accès gratuit à Kindercity et Sciencity, repas de midi et goûter inclus${info.hours ? `; ${info.hours}` : ''}. Inscription par jour ou à la semaine.`;
+      return normalizeEvent({
+        source: 'explorit',
+        title,
+        startDate: p.startDate,
+        endDate: p.endDate === p.startDate ? null : p.endDate,
+        locationName: EXPLORIT_VENUE,
+        locationText: EXPLORIT_ADDRESS,
+        city: 'Yverdon-les-Bains',
+        url: `${campUrl}#camp-${p.startDate}`,
+        description: desc,
+        ageText: `${info.ageMin}-${info.ageMax} ans`,
+        priceText: info.price,
+        tags: inferTags(`${title} ${desc} camp vacances enfants atelier explorit famille`),
+        sourceProvenance: `EXPLORiT Yverdon — camps de vacances Kids Club: ${campUrl}`,
+        officialSources: [campUrl, SOURCES.explorit.url],
+        evidence: clean(`${p.label} du ${p.startDate} au ${p.endDate} | ${info.price} | ${info.hours} | ${info.ageMin}-${info.ageMax} ans`).slice(0, 1200)
+      });
+    });
+}
+
+async function scrapeExplorit() {
+  const cfg = SOURCES.explorit;
+  const events = [];
+  const notes = [];
+  const errors = [];
+  try {
+    const listings = extractExploritListings(await fetchHtml(cfg.url, 20000));
+    const details = await fetchDetailsBatched(listings, { parse: html => parseExploritDetail(html), fallback: () => ({}), label: 'explorit' });
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const ev = listings.map((l, i) => exploritEventFromListing(l, details[i] || {}))
+      .filter(e => e.startDate && ((e.endDate || e.startDate) || '').slice(0, 10) >= todayIso);
+    events.push(...ev);
+    notes.push(`${listings.length} fiches événement, ${ev.length} à venir`);
+  } catch (e) { errors.push(`événements: ${e.message}`); }
+  try {
+    const $ = cheerio.load(await fetchHtml(cfg.campsUrl, 20000));
+    $('script, style, nav, header, footer').remove();
+    const info = parseExploritCampPeriods($('body').text());
+    const ev = exploritCampEvents(info, cfg.campsUrl);
+    events.push(...ev);
+    notes.push(`camps: ${info.periods.length} périodes publiées, ${ev.length} à venir`);
+    if (!info.periods.length) errors.push('camps: aucune période « Dates des camps » trouvée (markup changé ?)');
+  } catch (e) { errors.push(`camps: ${e.message}`); }
+  if (!events.length && errors.length) return [{ source: 'explorit', title: 'EXPLORiT Yverdon', url: cfg.url, error: errors.join(' ; ') }];
+  return { events: uniqBy(events, e => e.id), note: [...notes, ...errors].join(' ; ') };
+}
+
 function eventReviewQueueMarkdown(queue) {
   if (!queue.events.length) return '# Event review queue\n\nNo shortlisted recommendations.\n';
   return '# Event review queue — mandatory before final send\n\n'
@@ -8497,7 +8709,7 @@ async function collectAll() {
   // fast, and should remain visible even when a slow external source delays the
   // wider collection. Recommendation dedupe still prefers official web sources
   // over manual duplicates via canonicalRecommendationPool().
-  const sources = Object.entries({ manualJohan: loadManualJohanEvents, prioritizedTheatreCandidates: loadPrioritizedSourceCandidates, grandson: scrapeGrandson, yverdon: scrapeYverdon, ovv: scrapeOvv, emoi: scrapeEmoi, yverdonVille: scrapeYverdonVille, infomaniakYverdon: scrapeInfomaniakYverdon, agendaCh: scrapeAgendaCh, laDerivee: scrapeLaDerivee, orbe: scrapeOrbe, vallorbe: scrapeVallorbe, sainteCroix: scrapeSainteCroix, champvent: scrapeChampvent, echallens: scrapeEchallens, echallensTourisme: scrapeEchallensTourisme, avenches: scrapeAvenches, valleeDeJoux: scrapeValleeDeJoux, fribourgTerroir: scrapeFribourgTerroir, payerne: scrapePayerne, vullyLesLacs: scrapeVully, murtenMorat: scrapeMurtenMorat, chavornay: scrapeChavornay, laSauge: scrapeLaSauge, parcJuraVaudois: scrapeParcJuraVaudois, champPittet: scrapeChampPittet, buskers: scrapeBuskers, neuchatelStreetFood: scrapeNeuchatelStreetFood, castrum: scrapeCastrum, j3l: scrapeJ3l, grandsonChateau: scrapeGrandsonChateau, maisonAilleurs: scrapeMaisonAilleurs, latenium: scrapeLatenium, museeYverdon: scrapeMuseeYverdon, bibliothequeYverdon: scrapeBibliothequeYverdon, tempsLibre: scrapeTempsLibre, theatreDuPassage: scrapeTheatreDuPassage, lePommier: scrapeLePommier, theatreBennoBesson: scrapeTheatreBennoBesson, echandole: scrapeEchandole, leProgrammeVaudKids: scrapeLeProgrammeVaudKids, sunsetJazz: scrapeSunsetJazz, chateauLaSarraz: scrapeChateauLaSarraz, pomy: scrapePomy, chamblon: scrapeChamblon, mathod: scrapeMathod, cossonay: scrapeCossonay, fontaines: scrapeFontaines, valDeTravers: scrapeValDeTravers, vaudfamille: scrapeVaudfamille, cacy: scrapeCacy, laMarive: scrapeLaMarive, vaudTourisme: scrapeVaudTourisme, terreNature: scrapeTerreNature, neuchatelVinsTerroir: scrapeNeuchatelVinsTerroir, lanterneMagique: scrapeLanterneMagique, lucens: scrapeLucens });
+  const sources = Object.entries({ manualJohan: loadManualJohanEvents, prioritizedTheatreCandidates: loadPrioritizedSourceCandidates, grandson: scrapeGrandson, yverdon: scrapeYverdon, ovv: scrapeOvv, emoi: scrapeEmoi, yverdonVille: scrapeYverdonVille, infomaniakYverdon: scrapeInfomaniakYverdon, agendaCh: scrapeAgendaCh, laDerivee: scrapeLaDerivee, orbe: scrapeOrbe, vallorbe: scrapeVallorbe, sainteCroix: scrapeSainteCroix, champvent: scrapeChampvent, echallens: scrapeEchallens, echallensTourisme: scrapeEchallensTourisme, avenches: scrapeAvenches, valleeDeJoux: scrapeValleeDeJoux, fribourgTerroir: scrapeFribourgTerroir, payerne: scrapePayerne, vullyLesLacs: scrapeVully, murtenMorat: scrapeMurtenMorat, chavornay: scrapeChavornay, laSauge: scrapeLaSauge, parcJuraVaudois: scrapeParcJuraVaudois, champPittet: scrapeChampPittet, buskers: scrapeBuskers, neuchatelStreetFood: scrapeNeuchatelStreetFood, castrum: scrapeCastrum, j3l: scrapeJ3l, grandsonChateau: scrapeGrandsonChateau, maisonAilleurs: scrapeMaisonAilleurs, latenium: scrapeLatenium, museeYverdon: scrapeMuseeYverdon, bibliothequeYverdon: scrapeBibliothequeYverdon, tempsLibre: scrapeTempsLibre, theatreDuPassage: scrapeTheatreDuPassage, lePommier: scrapeLePommier, theatreBennoBesson: scrapeTheatreBennoBesson, echandole: scrapeEchandole, leProgrammeVaudKids: scrapeLeProgrammeVaudKids, sunsetJazz: scrapeSunsetJazz, chateauLaSarraz: scrapeChateauLaSarraz, pomy: scrapePomy, chamblon: scrapeChamblon, mathod: scrapeMathod, cossonay: scrapeCossonay, fontaines: scrapeFontaines, valDeTravers: scrapeValDeTravers, vaudfamille: scrapeVaudfamille, cacy: scrapeCacy, laMarive: scrapeLaMarive, vaudTourisme: scrapeVaudTourisme, terreNature: scrapeTerreNature, neuchatelVinsTerroir: scrapeNeuchatelVinsTerroir, lanterneMagique: scrapeLanterneMagique, lucens: scrapeLucens, explorit: scrapeExplorit });
 
   // Run sources with bounded concurrency so one slow/hanging source no longer
   // blocks the rest (root fix for the run overrunning the daily window — TASK-228).
@@ -9714,6 +9926,47 @@ async function runFixtureTests() {
   assert.strictEqual(lucensEventFromListing(qsListings[2], {}, qsToday), null, 'Lucens skips poste mobile');
   const qsMoudon = lucensEventFromListing({ id: '1', title: 'Match aux cartes', url: 'https://www.lucens.ch/N1/x.html', startDate: '2026-11-20', summary: '' }, { startDate: '2026-11-20', place: 'Ancienne caserne, Moudon' }, qsToday);
   assert.strictEqual(qsMoudon.city, 'Moudon', 'Lucens card hosted in Moudon keeps the real city');
+  // --- EXPLORiT Yverdon (Ticketack listing + Kids Club camps) ---
+  assert.deepStrictEqual(parseExploritDateLine('Le 13 décembre 2026 10:00'), { startDate: '2026-12-13T10:00:00+01:00', endDate: null }, 'EXPLORiT single date gets the DST-aware winter offset');
+  assert.deepStrictEqual(parseExploritDateLine('Du 3 décembre 2026 20:30'), { startDate: '2026-12-03T20:30:00+01:00', endDate: null }, 'EXPLORiT « Du … » series keeps the first session');
+  assert.deepStrictEqual(parseExploritDateLine('Du 3 au 5 juillet 2027 14:00'), { startDate: '2027-07-03T14:00:00+02:00', endDate: '2027-07-05' }, 'EXPLORiT range + summer offset');
+  assert.deepStrictEqual(parseExploritDateLine('Du 30 décembre 2026 au 2 janvier 2027'), { startDate: '2026-12-30', endDate: '2027-01-02' }, 'EXPLORiT cross-year range');
+  assert.strictEqual(parseExploritDateLine('Prochainement'), null);
+  const exploritCard = (url, title, date, teaser) => `<div class="tkt_program_event col-12 mt-3" data-type="service"><div class="event-inner"><div class="date text-center"><span><b>${date}</b></span></div><h6 class="title text-center"><b>${title}</b></h6><div class="free-text-1"><span class='text'><p>${teaser}</p></span></div><a class="link col-10" href="${url}"><span>En savoir plus</span></a></div></div>`;
+  const exploritListHtml = `<html><body>${exploritCard('https://explorit.ch/events/marche-de-noel-a-explorit/', 'Marché de Noël à EXPLORiT', 'Le 13 décembre 2026 10:00', 'Programme familial')}${exploritCard('https://explorit.ch/events/marche-de-noel-a-explorit/', 'Marché de Noël à EXPLORiT', 'Le 13 décembre 2026 10:00', 'Programme familial')}${exploritCard('https://explorit.ch/events/nouvel-an-a-explorit-2026/', 'Nouvel An à Explorit 2026', 'Le 31 décembre 2026 19:00', 'Venez fêter Nouvel An')}</body></html>`;
+  const exploritListings = extractExploritListings(exploritListHtml);
+  assert.strictEqual(exploritListings.length, 2, 'EXPLORiT dedupes the carousel-duplicated cards by URL');
+  assert.strictEqual(exploritListings[0].title, 'Marché de Noël à EXPLORiT');
+  const exploritDetail = parseExploritDetail('<div class="synopsis"><span class="text"><p><strong>Le Marché de Noël s’installe !</strong> Le <strong>13 décembre de 10h à 18h</strong>, en famille.</p><p>Au programme :<br>- Gospel à 16h<br>- Atelier bougie</p></span></div>');
+  assert.strictEqual(exploritDetail.endTime, '18:00');
+  assert.ok(/Gospel à 16h - Atelier bougie/.test(exploritDetail.description), 'EXPLORiT keeps spaces between block elements');
+  const exploritMarche = exploritEventFromListing(exploritListings[0], exploritDetail);
+  assert.strictEqual(exploritMarche.startDate, '2026-12-13T10:00:00+01:00');
+  assert.strictEqual(exploritMarche.endDate, '2026-12-13T18:00:00+01:00', 'EXPLORiT adds the closing time announced as « de 10h à 18h »');
+  assert.strictEqual(exploritMarche.city, 'Yverdon-les-Bains');
+  assert.strictEqual(estimateDistanceKm(exploritMarche), 0, 'EXPLORiT resolves to 0 km');
+  const exploritNewYear = parseExploritDetail('<div class="synopsis"><span class="text"><p>Menu Buffet.</p><p>Tarifs : 139 chf/adulte, 64 chf/enfant (6-12 ans compris), gratuit en dessous de 6 ans</p><p>Conditions : paiement à l’avance.</p></span></div>');
+  assert.strictEqual(exploritNewYear.priceText, '139 chf/adulte, 64 chf/enfant (6-12 ans compris), gratuit en dessous de 6 ans', 'EXPLORiT extracts the « Tarifs : » line');
+  const campsText = 'Camps de Vacances Un programme FUN ! Durant toute l’année, nous proposons pour les enfants de 4 à 12 ans des journées bien remplies. Dates des camps : Relâches : du lundi 8 au 12 février 2027 Pâques : du lundi 29 mars au vendredi 9 avril 2027 Eté : du lundi 5 juillet au vendredi 20 août 2027 Automne : du lundi 11 au vendredi 22 octobre 2027 Dates du prochain camp : du 8 au 12 février 2027 Prix : 95.- par jour 390.- pour la semaine complète (5 jours) 30% de réduction pour la fraterie Heures : Accueil entre 8h et 8h30 Départ entre 16h30 à 17h00 Dans cette journée';
+  const campInfo = parseExploritCampPeriods(campsText);
+  assert.deepStrictEqual(campInfo.periods.map(p => [p.label, p.startDate, p.endDate]), [
+    ['Relâches scolaires', '2027-02-08', '2027-02-12'],
+    ['Pâques', '2027-03-29', '2027-04-09'],
+    ['Été', '2027-07-05', '2027-08-20'],
+    ['Automne', '2027-10-11', '2027-10-22']
+  ], 'EXPLORiT camp periods (same-month, cross-month, optional weekday words)');
+  assert.strictEqual(campInfo.price, 'CHF 95.–/jour · CHF 390.– la semaine (5 jours) · −30 % fratrie');
+  assert.deepStrictEqual([campInfo.ageMin, campInfo.ageMax], [4, 12]);
+  assert.strictEqual(campInfo.hours, 'accueil 8h–8h30, départ 16h30–17h00');
+  assert.strictEqual(parseExploritCampPeriods('Aucun camp').periods.length, 0, 'EXPLORiT: no camp section → no periods (scraper reports a markup change)');
+  const campCross = parseExploritCampPeriods('Dates des camps : Noël : du lundi 28 décembre au vendredi 1 janvier 2027 Prix : 95.- par jour');
+  assert.deepStrictEqual([campCross.periods[0].startDate, campCross.periods[0].endDate], ['2026-12-28', '2027-01-01'], 'EXPLORiT cross-year camp');
+  const campEvents = exploritCampEvents(campInfo, 'https://explorit.ch/kidsclub/camps-vacances-yverdon/', new Date('2027-03-30T00:00:00Z'));
+  assert.strictEqual(campEvents.length, 3, 'EXPLORiT drops camps already finished (Relâches), keeps the running Pâques camp');
+  assert.strictEqual(campEvents[0].url, 'https://explorit.ch/kidsclub/camps-vacances-yverdon/#camp-2027-03-29', 'EXPLORiT camp keeps a stable per-period URL');
+  assert.deepStrictEqual([campEvents[0].ageMin, campEvents[0].ageMax, campEvents[0].city], [4, 12, 'Yverdon-les-Bains']);
+  assert.ok(/CHF 95/.test(campEvents[0].priceText) && /Kids Club/.test(campEvents[0].title));
+  assert.notStrictEqual(campEvents[0].id, campEvents[1].id, 'EXPLORiT camp periods get distinct stable ids');
   const lanterneEvents = lanterneMagiqueEvents(lanterneClub, lanterneToday);
   assert.strictEqual(lanterneEvents.length, 3);
   assert.strictEqual(lanterneEvents[0].startDate, '2026-11-04T13:30:00+01:00', 'Lanterne séance gets the DST-aware club start');
@@ -10490,4 +10743,4 @@ if (require.main === module) {
   main().catch(err => { console.error(err); process.exit(1); });
 }
 
-module.exports = { parseFrenchDate, parseInfomaniakDateRange, normalizeEvent, rejectionReason, scoreEvent, scoreEventStage1, listingView, isDataPoor, isEnrichableUrl, extractDetailFields, mergeEnrichment, selectPromising, enrichPromisingCandidates, TWO_STAGE_CONFIG, telegramSummary, eventReviewQueue, shortlistedRecommendations, isEvergreenEvent, isFridayEveningEvent, windowFriday, nextWeekendWindow, DIGEST_SIZE, TASTE_CONFIG, eventSignature, tasteSignals, applyTasteCuration, loadShownState, shownSignaturesWithin, recordShownEvents, loadTasteFeedback, feedbackAdjustment, SHOWN_STATE_FILE, TASTE_FEEDBACK_FILE, canonicalRecommendationPool, loadManualJohanEvents, loadPrioritizedSourceCandidates, extractGrandsonCalendarOccurrences, parseGrandsonDetail, scrapeGrandson, scrapeYverdon, buildGeocityEvent, parseEmoiEvent, scrapeEmoi, yverdonVilleEventUrl, scrapeYverdonVille, scrapeInfomaniakYverdon, extractAgendaChProfiles, scrapeAgendaCh, extractLaDeriveeApiToken, parseLaDeriveeEvent, scrapeLaDerivee, parseOrbeEvent, scrapeOrbe, extractVallorbeListings, parseVallorbeDetail, parseVallorbeConditions, parseVallorbeStructured, vallorbeFallbackEvent, parseVallorbeEndTime, parseVallorbeDateTime, scrapeVallorbe, extractSainteCroixListings, parseSainteCroixDetail, parseSainteCroixDateTime, sainteCroixFallbackEvent, iwebRangeUrl, fetchDetailsBatched, scrapeSainteCroix, parseChampventDateRanges, extractChampventNewsListings, extractChampventManifestationRows, parseChampventNewsDetail, scrapeChampvent, extractEchallensListings, parseEchallensDetail, scrapeEchallens, extractEchallensTourismeListings, parseEchallensTourismeDateRange, inferYearForDayMonth, parseEchallensTourismeDetail, fetchEchallensTourismeDetails, scrapeEchallensTourisme, extractTempsLibreListings, parseTempsLibreDetail, scrapeTempsLibre, extractTheatreDuPassageFamilyListings, parseTheatreDuPassageDetail, scrapeTheatreDuPassage, extractTheatreBennoBessonListings, scrapeTheatreBennoBesson, parseEchandoleDateText, extractEchandoleListings, parseEchandoleDetail, scrapeEchandole, extractLeProgrammeVaudListings, parseLeProgrammeVaudDetail, scrapeLeProgrammeVaudKids, extractNeuchatelVilleListings, parseNeuchatelVilleDetail, scrapeNeuchatelVille, extractLePommierListings, parseLePommierDetail, scrapeLePommier, avenchesDateToIso, parseAvenchesEvent, scrapeAvenches, parseValleeDeJouxEvent, scrapeValleeDeJoux, parseFribourgHoraire, fribourgCity, parseFribourgDetail, scrapeFribourgTerroir, parsePayerneDateSentence, extractPayerneCards, scrapePayerne, parseVullyListingDate, extractVullyListings, assignVullyYears, scrapeVully, murtenMoratEventUrl, parseMurtenDetailTime, extractMurtenListings, parseMurtenDetail, scrapeMurtenMorat, chavornayEventUrl, parseChavornayDetailTime, extractChavornayListings, parseChavornayDetail, scrapeChavornay, parseLaSaugeDateLine, extractLaSaugeListings, assignLaSaugeYears, scrapeLaSauge, parseParcJuraVaudoisDate, parseParcJuraVaudoisTime, extractParcJuraVaudoisListings, assignParcJuraVaudoisYears, parseParcJuraVaudoisDetail, scrapeParcJuraVaudois, champPittetIsoDate, extractChampPittetListings, parseChampPittetDetail, scrapeChampPittet, ovvInferYear, ovvCityFromAddress, ovvEventId, extractOvvListings, ovvUtcToZurichIso, parseOvvDetail, ovvPrice, ovvEventFromListing, scrapeOvv, parseBuskersEditions, scrapeBuskers, parseNeuchatelStreetFoodInfo, scrapeNeuchatelStreetFood, castrumUtcToZurichIso, extractCastrumListings, castrumEventFromRow, scrapeCastrum, parseMaisonAilleursSlugDate, maisonAilleursLead, maisonAilleursTime, maisonAilleursAgeText, maisonAilleursPrice, maisonAilleursEventFromRecord, scrapeMaisonAilleurs, lateniumLead, lateniumTime, lateniumPrice, lateniumAgeText, lateniumEventFromRecord, scrapeLatenium, haversineKm, extractJ3lFeatures, j3lScopedRows, j3lIsoDate, j3lEventFromRow, scrapeJ3l, parseGrandsonChateauDates, parseGrandsonChateauTime, extractGrandsonChateauListings, parseGrandsonChateauDetail, grandsonChateauEventsFromListing, scrapeGrandsonChateau, parseMuseeYverdonDate, extractMuseeYverdonListings, parseMuseeYverdonDetail, museeYverdonEventsFromListing, scrapeMuseeYverdon, parseBibliothequeYverdonTitleDate, extractBibliothequeYverdonListings, parseBibliothequeYverdonDetail, bibliothequeYverdonEventFromListing, scrapeBibliothequeYverdon, extractSunsetJazzDays, sunsetJazzEventFromDay, scrapeSunsetJazz, laSarrazDayFromDetails, laSarrazPrice, parseLaSarrazEvent, scrapeChateauLaSarraz, parsePomyEvent, scrapePomy, parseChamblonEvent, scrapeChamblon, parseMathodEvent, scrapeMathod, extractCossonayListings, cossonaySummaryTimes, parseJEventsDetail, parseCossonayDetail, scrapeCossonay, scrapeJEventsCommune, parseFontainesDetail, scrapeFontaines, parseEventonJsonLdDate, valDeTraversCity, extractValDeTraversListings, valDeTraversEventFromRow, fetchValDeTraversTypes, scrapeValDeTravers, vaudfamilleDateParam, parseVaudfamilleLastPage, extractVaudfamilleListings, vaudfamilleEventFromListing, scrapeVaudfamille, cacyInferYear, parseCacyDateLine, extractCacyListings, parseCacyDetail, cacyEventFromListing, scrapeCacy, laMariveDateToIso, extractLaMariveListings, parseLaMariveDetail, laMariveEventFromListing, scrapeLaMarive, vaudTourismeMapIndex, parseVaudEventCards, collapseDateRuns, vaudTourismeCity, vaudTourismeEventsFromGroup, scrapeVaudTourisme, parseTerreNatureDateRange, terreNatureLocation, terreNatureWithinScope, terreNaturePractical, extractTerreNatureDetailFields, terreNatureEventFromDetail, scrapeTerreNature, isAdultAlcoholFocused, parseNeuchatelVinsTerroirDate, neuchatelVinsTerroirPlace, neuchatelVinsTerroirPractical, extractNeuchatelVinsTerroirCards, neuchatelVinsTerroirEventFromCard, scrapeNeuchatelVinsTerroir, parseLanterneDate, parseLanterneMagiqueClub, parsePetiteLanterne, lanterneMagiqueEvents, petiteLanterneEvents, scrapeLanterneMagique, parseQuicksiteDateHolder, quicksiteWindowQuery, extractQuicksiteListings, parseQuicksiteMeta, parseQuicksiteDetail, lucensEventFromListing, scrapeLucens };
+module.exports = { parseFrenchDate, parseInfomaniakDateRange, normalizeEvent, rejectionReason, scoreEvent, scoreEventStage1, listingView, isDataPoor, isEnrichableUrl, extractDetailFields, mergeEnrichment, selectPromising, enrichPromisingCandidates, TWO_STAGE_CONFIG, telegramSummary, eventReviewQueue, shortlistedRecommendations, isEvergreenEvent, isFridayEveningEvent, windowFriday, nextWeekendWindow, DIGEST_SIZE, TASTE_CONFIG, eventSignature, tasteSignals, applyTasteCuration, loadShownState, shownSignaturesWithin, recordShownEvents, loadTasteFeedback, feedbackAdjustment, SHOWN_STATE_FILE, TASTE_FEEDBACK_FILE, canonicalRecommendationPool, loadManualJohanEvents, loadPrioritizedSourceCandidates, extractGrandsonCalendarOccurrences, parseGrandsonDetail, scrapeGrandson, scrapeYverdon, buildGeocityEvent, parseEmoiEvent, scrapeEmoi, yverdonVilleEventUrl, scrapeYverdonVille, scrapeInfomaniakYverdon, extractAgendaChProfiles, scrapeAgendaCh, extractLaDeriveeApiToken, parseLaDeriveeEvent, scrapeLaDerivee, parseOrbeEvent, scrapeOrbe, extractVallorbeListings, parseVallorbeDetail, parseVallorbeConditions, parseVallorbeStructured, vallorbeFallbackEvent, parseVallorbeEndTime, parseVallorbeDateTime, scrapeVallorbe, extractSainteCroixListings, parseSainteCroixDetail, parseSainteCroixDateTime, sainteCroixFallbackEvent, iwebRangeUrl, fetchDetailsBatched, scrapeSainteCroix, parseChampventDateRanges, extractChampventNewsListings, extractChampventManifestationRows, parseChampventNewsDetail, scrapeChampvent, extractEchallensListings, parseEchallensDetail, scrapeEchallens, extractEchallensTourismeListings, parseEchallensTourismeDateRange, inferYearForDayMonth, parseEchallensTourismeDetail, fetchEchallensTourismeDetails, scrapeEchallensTourisme, extractTempsLibreListings, parseTempsLibreDetail, scrapeTempsLibre, extractTheatreDuPassageFamilyListings, parseTheatreDuPassageDetail, scrapeTheatreDuPassage, extractTheatreBennoBessonListings, scrapeTheatreBennoBesson, parseEchandoleDateText, extractEchandoleListings, parseEchandoleDetail, scrapeEchandole, extractLeProgrammeVaudListings, parseLeProgrammeVaudDetail, scrapeLeProgrammeVaudKids, extractNeuchatelVilleListings, parseNeuchatelVilleDetail, scrapeNeuchatelVille, extractLePommierListings, parseLePommierDetail, scrapeLePommier, avenchesDateToIso, parseAvenchesEvent, scrapeAvenches, parseValleeDeJouxEvent, scrapeValleeDeJoux, parseFribourgHoraire, fribourgCity, parseFribourgDetail, scrapeFribourgTerroir, parsePayerneDateSentence, extractPayerneCards, scrapePayerne, parseVullyListingDate, extractVullyListings, assignVullyYears, scrapeVully, murtenMoratEventUrl, parseMurtenDetailTime, extractMurtenListings, parseMurtenDetail, scrapeMurtenMorat, chavornayEventUrl, parseChavornayDetailTime, extractChavornayListings, parseChavornayDetail, scrapeChavornay, parseLaSaugeDateLine, extractLaSaugeListings, assignLaSaugeYears, scrapeLaSauge, parseParcJuraVaudoisDate, parseParcJuraVaudoisTime, extractParcJuraVaudoisListings, assignParcJuraVaudoisYears, parseParcJuraVaudoisDetail, scrapeParcJuraVaudois, champPittetIsoDate, extractChampPittetListings, parseChampPittetDetail, scrapeChampPittet, ovvInferYear, ovvCityFromAddress, ovvEventId, extractOvvListings, ovvUtcToZurichIso, parseOvvDetail, ovvPrice, ovvEventFromListing, scrapeOvv, parseBuskersEditions, scrapeBuskers, parseNeuchatelStreetFoodInfo, scrapeNeuchatelStreetFood, castrumUtcToZurichIso, extractCastrumListings, castrumEventFromRow, scrapeCastrum, parseMaisonAilleursSlugDate, maisonAilleursLead, maisonAilleursTime, maisonAilleursAgeText, maisonAilleursPrice, maisonAilleursEventFromRecord, scrapeMaisonAilleurs, lateniumLead, lateniumTime, lateniumPrice, lateniumAgeText, lateniumEventFromRecord, scrapeLatenium, haversineKm, extractJ3lFeatures, j3lScopedRows, j3lIsoDate, j3lEventFromRow, scrapeJ3l, parseGrandsonChateauDates, parseGrandsonChateauTime, extractGrandsonChateauListings, parseGrandsonChateauDetail, grandsonChateauEventsFromListing, scrapeGrandsonChateau, parseMuseeYverdonDate, extractMuseeYverdonListings, parseMuseeYverdonDetail, museeYverdonEventsFromListing, scrapeMuseeYverdon, parseBibliothequeYverdonTitleDate, extractBibliothequeYverdonListings, parseBibliothequeYverdonDetail, bibliothequeYverdonEventFromListing, scrapeBibliothequeYverdon, extractSunsetJazzDays, sunsetJazzEventFromDay, scrapeSunsetJazz, laSarrazDayFromDetails, laSarrazPrice, parseLaSarrazEvent, scrapeChateauLaSarraz, parsePomyEvent, scrapePomy, parseChamblonEvent, scrapeChamblon, parseMathodEvent, scrapeMathod, extractCossonayListings, cossonaySummaryTimes, parseJEventsDetail, parseCossonayDetail, scrapeCossonay, scrapeJEventsCommune, parseFontainesDetail, scrapeFontaines, parseEventonJsonLdDate, valDeTraversCity, extractValDeTraversListings, valDeTraversEventFromRow, fetchValDeTraversTypes, scrapeValDeTravers, vaudfamilleDateParam, parseVaudfamilleLastPage, extractVaudfamilleListings, vaudfamilleEventFromListing, scrapeVaudfamille, cacyInferYear, parseCacyDateLine, extractCacyListings, parseCacyDetail, cacyEventFromListing, scrapeCacy, laMariveDateToIso, extractLaMariveListings, parseLaMariveDetail, laMariveEventFromListing, scrapeLaMarive, vaudTourismeMapIndex, parseVaudEventCards, collapseDateRuns, vaudTourismeCity, vaudTourismeEventsFromGroup, scrapeVaudTourisme, parseTerreNatureDateRange, terreNatureLocation, terreNatureWithinScope, terreNaturePractical, extractTerreNatureDetailFields, terreNatureEventFromDetail, scrapeTerreNature, isAdultAlcoholFocused, parseNeuchatelVinsTerroirDate, neuchatelVinsTerroirPlace, neuchatelVinsTerroirPractical, extractNeuchatelVinsTerroirCards, neuchatelVinsTerroirEventFromCard, scrapeNeuchatelVinsTerroir, parseLanterneDate, parseLanterneMagiqueClub, parsePetiteLanterne, lanterneMagiqueEvents, petiteLanterneEvents, scrapeLanterneMagique, parseQuicksiteDateHolder, quicksiteWindowQuery, extractQuicksiteListings, parseQuicksiteMeta, parseQuicksiteDetail, lucensEventFromListing, scrapeLucens, parseExploritDateLine, extractExploritListings, parseExploritDetail, exploritEventFromListing, parseExploritCampPeriods, exploritCampEvents, scrapeExplorit };
