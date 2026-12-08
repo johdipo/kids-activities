@@ -852,6 +852,23 @@ const SOURCES = {
     baseUrl: 'https://www.lucens.ch',
     kind: 'quicksite-commune-agenda-lucens'
   },
+  romainmotier: {
+    // Commune de Romainmôtier-Envy (Jura vaudois / Vallon du Nozon, ~20 km d'Yverdon) — agenda
+    // « Actualité & manifestations » du site communal. Fit terroir/village fort : **Les Sonnailles**
+    // (foire populaire automnale, 80+ exposants, monde campanaire, musique, animations), Repair
+    // Café du Vallon du Nozon (objets, jouets, vélos — familles), distribution des sapins de Noël
+    // sur la place du Bourg (vin chaud, friandises). Site WordPress (robots.txt : `Crawl-delay: 10`
+    // → un seul GET par run, aucune fiche détail). Toute la page `/actualite-manifestations/agenda/`
+    // est un accordéon `ul.accordion > li.item#post-<id>` : `span.date` « JJ.MM.AAAA » ou
+    // « JJ.MM.AAAA – JJ.MM.AAAA », `h4` titre, `span.city`, puis `.dropdown` = description complète
+    // (l'heure n'existe que dans le texte libre : « dès 10h30 »). Pas d'URL par événement → URL
+    // stable `…/agenda/#post-<id>`. Le filtre de dates du formulaire (aujourd'hui → +3 mois) n'est pas
+    // appliqué côté serveur : les événements 2027-2028 (Sonnailles) sont bien présents.
+    // Écartés : fermetures du bureau communal, après-midi des aînés (PDF), séances du Conseil.
+    url: 'https://romainmotier.ch/actualite-manifestations/agenda/',
+    baseUrl: 'https://romainmotier.ch',
+    kind: 'wordpress-accordion-commune-agenda-romainmotier'
+  },
   explorit: {
     // EXPLORiT — centre de loisirs et de découvertes pour enfants d'Yverdon-les-Bains (Y-Parc,
     // Avenue des Découvertes 1, ~0 km) : Kindercity (jeux 0-8 ans), Sciencity, Cinestudio (5
@@ -8461,6 +8478,93 @@ async function scrapeLucens(today = new Date()) {
 }
 
 // ---------------------------------------------------------------------------
+// Romainmôtier-Envy — commune agenda (WordPress accordion, TASK-204)
+// ---------------------------------------------------------------------------
+const ROMAINMOTIER_SKIP = /bureau communal|ferm[ée]|a[îi]n[ée]s|conseil (?:g[ée]n[ée]ral|communal)|enqu[êe]te publique|d[ée]chet|assembl[ée]e (?:g[ée]n[ée]rale|communale)/i;
+
+function romainmotierDate(text) {
+  const m = clean(text).match(/(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+  return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : null;
+}
+
+function extractRomainmotierListings(html, baseUrl = SOURCES.romainmotier.baseUrl) {
+  const $ = cheerio.load(html);
+  const out = [];
+  $('ul.accordion > li.item, li.item[id^="post-"]').each((_, el) => {
+    const li = $(el);
+    const id = (li.attr('id') || '').replace(/^post-/, '');
+    const dateText = clean(li.find('.postmetadata .date').first().text());
+    const dates = [...dateText.matchAll(/\d{1,2}\.\d{1,2}\.\d{4}/g)].map(m => romainmotierDate(m[0]));
+    const h4 = li.find('h4').first().clone();
+    const city = clean(h4.find('.city').text());
+    h4.find('.city, .icon').remove();
+    const title = clean(h4.text());
+    const body = li.find('.dropdown').first().clone();
+    body.find('script, style, img, a.button').remove();
+    const description = clean(body.text()).replace(/\b(?:Articles|Télécharger)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!id || !title || !dates[0]) return;
+    out.push({
+      id, title, city, description,
+      startDate: dates[0],
+      endDate: dates[1] && dates[1] > dates[0] ? dates[1] : null,
+      url: `${baseUrl}/actualite-manifestations/agenda/#post-${id}`
+    });
+  });
+  return uniqBy(out, l => l.id);
+}
+
+function romainmotierEventFromListing(l, today = new Date()) {
+  if (ROMAINMOTIER_SKIP.test(l.title)) return null;
+  // Description of PDF-only invitations ("Invitation_xxx Télécharger") carries no information.
+  const desc = /^[\w-]+\s*$/.test(l.description) ? '' : l.description;
+  const hay = `${l.title} ${desc}`;
+  // Time only for single-day events: multi-day items (Sonnailles) list per-day hours in the text.
+  const startDate = l.endDate ? l.startDate : isoDate(l.startDate, desc);
+  const todayIso = today.toISOString().slice(0, 10);
+  if (((l.endDate || l.startDate) || '') < todayIso) return null;
+  let priceText = '';
+  if (/gratuit|entr[ée]e libre|offerts? par la commune/i.test(hay)) priceText = /sapins?/i.test(hay) ? 'Gratuit (offert par la Commune)' : 'Entrée libre';
+  else if (/entr[ée]es? payantes?/i.test(hay)) priceText = 'Entrée payante (tarif non publié)';
+  else {
+    const chf = hay.match(/(?:CHF|Fr\.?)\s*\d+(?:[.,]\d{2})?|\d+(?:[.,]\d{2})?\s*(?:CHF|francs?)/i);
+    if (chf) priceText = clean(chf[0]);
+  }
+  const familyHint = /enfant|famille|jouet|tous publics?|destin[ée]e? [àa] tous|sapin|foire populaire|animations?/i.test(hay);
+  const age = parseAge('', familyHint ? `${hay} tout public famille` : hay);
+  const placeMatch = desc.match(/\b(?:sur la place du Bourg|place du Bourg|Abbatiale|Champbaillard|Grande salle[^.,;]*|salle (?:villageoise|polyvalente)[^.,;]*)/i);
+  const place = placeMatch ? clean(placeMatch[0]).replace(/^sur la /i, '').replace(/^(?:à|a) /i, '').replace(/^place du Bourg/i, 'Place du Bourg') : 'Romainmôtier-Envy';
+  return normalizeEvent({
+    source: 'romainmotier',
+    title: l.title.replace(/\s+/g, ' ').trim(),
+    startDate,
+    endDate: l.endDate || null,
+    locationName: place,
+    locationText: place === 'Romainmôtier-Envy' ? 'Romainmôtier-Envy, 1323 Romainmôtier-Envy' : `${place}, 1323 Romainmôtier-Envy`,
+    city: 'Romainmôtier-Envy',
+    url: l.url,
+    description: desc,
+    ageText: age.ageText,
+    priceText,
+    tags: inferTags(`${hay} village${familyHint ? ' famille' : ''}`),
+    sourceProvenance: `Commune de Romainmôtier-Envy — agenda des manifestations: ${l.url}`,
+    officialSources: uniqBy([l.url, SOURCES.romainmotier.url], x => x),
+    evidence: clean([l.startDate, l.endDate, priceText, desc].filter(Boolean).join(' | ')).slice(0, 1200)
+  });
+}
+
+async function scrapeRomainmotier(today = new Date()) {
+  const cfg = SOURCES.romainmotier;
+  let html;
+  try { html = await fetchHtml(cfg.url, 20000); } catch (e) {
+    return [{ source: 'romainmotier', title: 'Romainmôtier-Envy — agenda', url: cfg.url, error: e.message }];
+  }
+  const listings = extractRomainmotierListings(html, cfg.baseUrl);
+  if (!listings.length) return [{ source: 'romainmotier', title: 'Romainmôtier-Envy — agenda', url: cfg.url, error: 'aucun li.item trouvé (markup changé ?)' }];
+  const events = listings.map(l => romainmotierEventFromListing(l, today)).filter(Boolean);
+  return { events: uniqBy(events, e => e.id), note: `${listings.length} items, ${events.length} à venir/retenus` };
+}
+
+// ---------------------------------------------------------------------------
 // EXPLORiT — centre de loisirs / sciences pour enfants (Y-Parc, Yverdon-les-Bains)
 // ---------------------------------------------------------------------------
 const EXPLORIT_VENUE = 'EXPLORiT (Kindercity / Sciencity / Cinestudio)';
@@ -8709,7 +8813,7 @@ async function collectAll() {
   // fast, and should remain visible even when a slow external source delays the
   // wider collection. Recommendation dedupe still prefers official web sources
   // over manual duplicates via canonicalRecommendationPool().
-  const sources = Object.entries({ manualJohan: loadManualJohanEvents, prioritizedTheatreCandidates: loadPrioritizedSourceCandidates, grandson: scrapeGrandson, yverdon: scrapeYverdon, ovv: scrapeOvv, emoi: scrapeEmoi, yverdonVille: scrapeYverdonVille, infomaniakYverdon: scrapeInfomaniakYverdon, agendaCh: scrapeAgendaCh, laDerivee: scrapeLaDerivee, orbe: scrapeOrbe, vallorbe: scrapeVallorbe, sainteCroix: scrapeSainteCroix, champvent: scrapeChampvent, echallens: scrapeEchallens, echallensTourisme: scrapeEchallensTourisme, avenches: scrapeAvenches, valleeDeJoux: scrapeValleeDeJoux, fribourgTerroir: scrapeFribourgTerroir, payerne: scrapePayerne, vullyLesLacs: scrapeVully, murtenMorat: scrapeMurtenMorat, chavornay: scrapeChavornay, laSauge: scrapeLaSauge, parcJuraVaudois: scrapeParcJuraVaudois, champPittet: scrapeChampPittet, buskers: scrapeBuskers, neuchatelStreetFood: scrapeNeuchatelStreetFood, castrum: scrapeCastrum, j3l: scrapeJ3l, grandsonChateau: scrapeGrandsonChateau, maisonAilleurs: scrapeMaisonAilleurs, latenium: scrapeLatenium, museeYverdon: scrapeMuseeYverdon, bibliothequeYverdon: scrapeBibliothequeYverdon, tempsLibre: scrapeTempsLibre, theatreDuPassage: scrapeTheatreDuPassage, lePommier: scrapeLePommier, theatreBennoBesson: scrapeTheatreBennoBesson, echandole: scrapeEchandole, leProgrammeVaudKids: scrapeLeProgrammeVaudKids, sunsetJazz: scrapeSunsetJazz, chateauLaSarraz: scrapeChateauLaSarraz, pomy: scrapePomy, chamblon: scrapeChamblon, mathod: scrapeMathod, cossonay: scrapeCossonay, fontaines: scrapeFontaines, valDeTravers: scrapeValDeTravers, vaudfamille: scrapeVaudfamille, cacy: scrapeCacy, laMarive: scrapeLaMarive, vaudTourisme: scrapeVaudTourisme, terreNature: scrapeTerreNature, neuchatelVinsTerroir: scrapeNeuchatelVinsTerroir, lanterneMagique: scrapeLanterneMagique, lucens: scrapeLucens, explorit: scrapeExplorit });
+  const sources = Object.entries({ manualJohan: loadManualJohanEvents, prioritizedTheatreCandidates: loadPrioritizedSourceCandidates, grandson: scrapeGrandson, yverdon: scrapeYverdon, ovv: scrapeOvv, emoi: scrapeEmoi, yverdonVille: scrapeYverdonVille, infomaniakYverdon: scrapeInfomaniakYverdon, agendaCh: scrapeAgendaCh, laDerivee: scrapeLaDerivee, orbe: scrapeOrbe, vallorbe: scrapeVallorbe, sainteCroix: scrapeSainteCroix, champvent: scrapeChampvent, echallens: scrapeEchallens, echallensTourisme: scrapeEchallensTourisme, avenches: scrapeAvenches, valleeDeJoux: scrapeValleeDeJoux, fribourgTerroir: scrapeFribourgTerroir, payerne: scrapePayerne, vullyLesLacs: scrapeVully, murtenMorat: scrapeMurtenMorat, chavornay: scrapeChavornay, laSauge: scrapeLaSauge, parcJuraVaudois: scrapeParcJuraVaudois, champPittet: scrapeChampPittet, buskers: scrapeBuskers, neuchatelStreetFood: scrapeNeuchatelStreetFood, castrum: scrapeCastrum, j3l: scrapeJ3l, grandsonChateau: scrapeGrandsonChateau, maisonAilleurs: scrapeMaisonAilleurs, latenium: scrapeLatenium, museeYverdon: scrapeMuseeYverdon, bibliothequeYverdon: scrapeBibliothequeYverdon, tempsLibre: scrapeTempsLibre, theatreDuPassage: scrapeTheatreDuPassage, lePommier: scrapeLePommier, theatreBennoBesson: scrapeTheatreBennoBesson, echandole: scrapeEchandole, leProgrammeVaudKids: scrapeLeProgrammeVaudKids, sunsetJazz: scrapeSunsetJazz, chateauLaSarraz: scrapeChateauLaSarraz, pomy: scrapePomy, chamblon: scrapeChamblon, mathod: scrapeMathod, cossonay: scrapeCossonay, fontaines: scrapeFontaines, valDeTravers: scrapeValDeTravers, vaudfamille: scrapeVaudfamille, cacy: scrapeCacy, laMarive: scrapeLaMarive, vaudTourisme: scrapeVaudTourisme, terreNature: scrapeTerreNature, neuchatelVinsTerroir: scrapeNeuchatelVinsTerroir, lanterneMagique: scrapeLanterneMagique, lucens: scrapeLucens, explorit: scrapeExplorit, romainmotier: scrapeRomainmotier });
 
   // Run sources with bounded concurrency so one slow/hanging source no longer
   // blocks the rest (root fix for the run overrunning the daily window — TASK-228).
@@ -9885,6 +9989,38 @@ async function runFixtureTests() {
   assert.deepStrictEqual(lanterneClub.nextFilm, { title: 'Matilda', date: '2026-11-04' }, 'Lanterne reads the next film under « Prochaine séance »');
   assert.ok(/^CHF 40\.– pour les 8 séances/.test(lanterneClub.priceText), 'Lanterne reads the season tariff');
   const lanterneToday = new Date('2026-11-02T00:00:00Z');
+  // --- Romainmôtier-Envy (WordPress accordion commune agenda) ---
+  const rmItem = (id, filters, date, title, city, body) => `<li class="item blue" id="post-${id}" data-filters='${filters}'><div class="container grid-flex align-center"><div class="grid-3"><p class="postmetadata"><span class="date">
+    ${date}   </span></p></div><div class="grid-9"><h4 class="h3 selector">
+    ${title}<br><span class="city">${city}</span><span class="icon"></span></h4></div></div><div class="container dropdown blue"><div class="grid-9"><p class="wp-block-paragraph">${body}</p></div></div></li>`;
+  const rmHtml = `<html><body><ul class="accordion">${[
+    rmItem(1, 'romainmotier-envy', '12.12.2026', 'Distribution des Sapins de Noël', 'Romainmôtier-Envy', 'La distribution aura lieu le <strong>samedi 12 décembre 2026 dès 10h30</strong> sur la place du Bourg. Café, vin chaud. Sapins offerts par la Commune.'),
+    rmItem(2, '', '23.12.2026 – 08.01.2027', 'Fermeture hivernale du bureau communal', '', 'Le bureau communal sera fermé.'),
+    rmItem(3, 'romainmotier-envy', '27.01.2027', 'Après-midi des aînés', 'Romainmôtier-Envy', 'Invitation_apres_midi Télécharger'),
+    rmItem(4, 'romainmotier-envy', '08.10.2027 – 10.10.2027', 'Les Sonnailles 2027', 'Romainmôtier-Envy', 'Foire populaire avec animations à Champbaillard. Entrées payantes, du vendredi midi au dimanche soir 17h.'),
+    rmItem(5, 'romainmotier-envy', '24.01.2027', 'RepairMôtier – Repair Café', 'Romainmôtier-Envy', 'Réparez jouets et vélos gratuitement. 24 janvier 2027 de 14h à 17h.'),
+    rmItem(6, 'romainmotier-envy', '01.11.2026', 'Passé', 'Romainmôtier-Envy', 'Déjà fini.')
+  ].join('')}</ul></body></html>`;
+  const rmListings = extractRomainmotierListings(rmHtml);
+  assert.strictEqual(rmListings.length, 6, 'Romainmôtier: one listing per accordion item');
+  assert.strictEqual(rmListings[0].title, 'Distribution des Sapins de Noël', 'Romainmôtier: title excludes city/icon spans');
+  assert.strictEqual(rmListings[0].url, 'https://romainmotier.ch/actualite-manifestations/agenda/#post-1', 'Romainmôtier: stable per-item URL');
+  assert.deepStrictEqual([rmListings[1].startDate, rmListings[1].endDate], ['2026-12-23', '2027-01-08'], 'Romainmôtier: date range parsed');
+  assert.strictEqual(romainmotierDate('x 05.03.2027'), '2027-03-05');
+  const rmToday = new Date('2026-12-08T09:30:00Z');
+  const rmEvents = rmListings.map(l => romainmotierEventFromListing(l, rmToday)).filter(Boolean);
+  assert.deepStrictEqual(rmEvents.map(e => e.title), ['Distribution des Sapins de Noël', 'Les Sonnailles 2027', 'RepairMôtier – Repair Café'], 'Romainmôtier: skips bureau/aînés/past items');
+  assert.strictEqual(rmEvents[0].startDate, '2026-12-12T10:30:00+01:00', 'Romainmôtier: winter DST time from free text');
+  assert.strictEqual(rmEvents[0].locationName, 'Place du Bourg');
+  assert.ok(/Gratuit/.test(rmEvents[0].priceText), 'Romainmôtier: free sapins');
+  assert.strictEqual(rmEvents[1].startDate, '2027-10-08', 'Romainmôtier: multi-day stays date-level');
+  assert.strictEqual(rmEvents[1].endDate, '2027-10-10');
+  assert.strictEqual(rmEvents[1].locationName, 'Champbaillard');
+  assert.ok(/payante/.test(rmEvents[1].priceText), 'Romainmôtier: paid entry noted');
+  assert.strictEqual(rmEvents[2].startDate, '2027-01-24T14:00:00+01:00');
+  assert.strictEqual(estimateDistanceKm(rmEvents[0]), 20, 'Romainmôtier resolves to ~20 km');
+  assert.notStrictEqual(rmEvents[0].id, rmEvents[2].id, 'Romainmôtier: distinct stable ids');
+  assert.strictEqual(extractRomainmotierListings('<html><body>rien</body></html>').length, 0, 'Romainmôtier: markup change → 0 listings');
   // --- Lucens (Quicksite CMS commune agenda) ---
   assert.strictEqual(parseQuicksiteDateHolder('13 Nov 2026'), '2026-11-13');
   assert.strictEqual(parseQuicksiteDateHolder('5 Déc 2026'), '2026-12-05', 'accented abbreviated month');
@@ -10743,4 +10879,4 @@ if (require.main === module) {
   main().catch(err => { console.error(err); process.exit(1); });
 }
 
-module.exports = { parseFrenchDate, parseInfomaniakDateRange, normalizeEvent, rejectionReason, scoreEvent, scoreEventStage1, listingView, isDataPoor, isEnrichableUrl, extractDetailFields, mergeEnrichment, selectPromising, enrichPromisingCandidates, TWO_STAGE_CONFIG, telegramSummary, eventReviewQueue, shortlistedRecommendations, isEvergreenEvent, isFridayEveningEvent, windowFriday, nextWeekendWindow, DIGEST_SIZE, TASTE_CONFIG, eventSignature, tasteSignals, applyTasteCuration, loadShownState, shownSignaturesWithin, recordShownEvents, loadTasteFeedback, feedbackAdjustment, SHOWN_STATE_FILE, TASTE_FEEDBACK_FILE, canonicalRecommendationPool, loadManualJohanEvents, loadPrioritizedSourceCandidates, extractGrandsonCalendarOccurrences, parseGrandsonDetail, scrapeGrandson, scrapeYverdon, buildGeocityEvent, parseEmoiEvent, scrapeEmoi, yverdonVilleEventUrl, scrapeYverdonVille, scrapeInfomaniakYverdon, extractAgendaChProfiles, scrapeAgendaCh, extractLaDeriveeApiToken, parseLaDeriveeEvent, scrapeLaDerivee, parseOrbeEvent, scrapeOrbe, extractVallorbeListings, parseVallorbeDetail, parseVallorbeConditions, parseVallorbeStructured, vallorbeFallbackEvent, parseVallorbeEndTime, parseVallorbeDateTime, scrapeVallorbe, extractSainteCroixListings, parseSainteCroixDetail, parseSainteCroixDateTime, sainteCroixFallbackEvent, iwebRangeUrl, fetchDetailsBatched, scrapeSainteCroix, parseChampventDateRanges, extractChampventNewsListings, extractChampventManifestationRows, parseChampventNewsDetail, scrapeChampvent, extractEchallensListings, parseEchallensDetail, scrapeEchallens, extractEchallensTourismeListings, parseEchallensTourismeDateRange, inferYearForDayMonth, parseEchallensTourismeDetail, fetchEchallensTourismeDetails, scrapeEchallensTourisme, extractTempsLibreListings, parseTempsLibreDetail, scrapeTempsLibre, extractTheatreDuPassageFamilyListings, parseTheatreDuPassageDetail, scrapeTheatreDuPassage, extractTheatreBennoBessonListings, scrapeTheatreBennoBesson, parseEchandoleDateText, extractEchandoleListings, parseEchandoleDetail, scrapeEchandole, extractLeProgrammeVaudListings, parseLeProgrammeVaudDetail, scrapeLeProgrammeVaudKids, extractNeuchatelVilleListings, parseNeuchatelVilleDetail, scrapeNeuchatelVille, extractLePommierListings, parseLePommierDetail, scrapeLePommier, avenchesDateToIso, parseAvenchesEvent, scrapeAvenches, parseValleeDeJouxEvent, scrapeValleeDeJoux, parseFribourgHoraire, fribourgCity, parseFribourgDetail, scrapeFribourgTerroir, parsePayerneDateSentence, extractPayerneCards, scrapePayerne, parseVullyListingDate, extractVullyListings, assignVullyYears, scrapeVully, murtenMoratEventUrl, parseMurtenDetailTime, extractMurtenListings, parseMurtenDetail, scrapeMurtenMorat, chavornayEventUrl, parseChavornayDetailTime, extractChavornayListings, parseChavornayDetail, scrapeChavornay, parseLaSaugeDateLine, extractLaSaugeListings, assignLaSaugeYears, scrapeLaSauge, parseParcJuraVaudoisDate, parseParcJuraVaudoisTime, extractParcJuraVaudoisListings, assignParcJuraVaudoisYears, parseParcJuraVaudoisDetail, scrapeParcJuraVaudois, champPittetIsoDate, extractChampPittetListings, parseChampPittetDetail, scrapeChampPittet, ovvInferYear, ovvCityFromAddress, ovvEventId, extractOvvListings, ovvUtcToZurichIso, parseOvvDetail, ovvPrice, ovvEventFromListing, scrapeOvv, parseBuskersEditions, scrapeBuskers, parseNeuchatelStreetFoodInfo, scrapeNeuchatelStreetFood, castrumUtcToZurichIso, extractCastrumListings, castrumEventFromRow, scrapeCastrum, parseMaisonAilleursSlugDate, maisonAilleursLead, maisonAilleursTime, maisonAilleursAgeText, maisonAilleursPrice, maisonAilleursEventFromRecord, scrapeMaisonAilleurs, lateniumLead, lateniumTime, lateniumPrice, lateniumAgeText, lateniumEventFromRecord, scrapeLatenium, haversineKm, extractJ3lFeatures, j3lScopedRows, j3lIsoDate, j3lEventFromRow, scrapeJ3l, parseGrandsonChateauDates, parseGrandsonChateauTime, extractGrandsonChateauListings, parseGrandsonChateauDetail, grandsonChateauEventsFromListing, scrapeGrandsonChateau, parseMuseeYverdonDate, extractMuseeYverdonListings, parseMuseeYverdonDetail, museeYverdonEventsFromListing, scrapeMuseeYverdon, parseBibliothequeYverdonTitleDate, extractBibliothequeYverdonListings, parseBibliothequeYverdonDetail, bibliothequeYverdonEventFromListing, scrapeBibliothequeYverdon, extractSunsetJazzDays, sunsetJazzEventFromDay, scrapeSunsetJazz, laSarrazDayFromDetails, laSarrazPrice, parseLaSarrazEvent, scrapeChateauLaSarraz, parsePomyEvent, scrapePomy, parseChamblonEvent, scrapeChamblon, parseMathodEvent, scrapeMathod, extractCossonayListings, cossonaySummaryTimes, parseJEventsDetail, parseCossonayDetail, scrapeCossonay, scrapeJEventsCommune, parseFontainesDetail, scrapeFontaines, parseEventonJsonLdDate, valDeTraversCity, extractValDeTraversListings, valDeTraversEventFromRow, fetchValDeTraversTypes, scrapeValDeTravers, vaudfamilleDateParam, parseVaudfamilleLastPage, extractVaudfamilleListings, vaudfamilleEventFromListing, scrapeVaudfamille, cacyInferYear, parseCacyDateLine, extractCacyListings, parseCacyDetail, cacyEventFromListing, scrapeCacy, laMariveDateToIso, extractLaMariveListings, parseLaMariveDetail, laMariveEventFromListing, scrapeLaMarive, vaudTourismeMapIndex, parseVaudEventCards, collapseDateRuns, vaudTourismeCity, vaudTourismeEventsFromGroup, scrapeVaudTourisme, parseTerreNatureDateRange, terreNatureLocation, terreNatureWithinScope, terreNaturePractical, extractTerreNatureDetailFields, terreNatureEventFromDetail, scrapeTerreNature, isAdultAlcoholFocused, parseNeuchatelVinsTerroirDate, neuchatelVinsTerroirPlace, neuchatelVinsTerroirPractical, extractNeuchatelVinsTerroirCards, neuchatelVinsTerroirEventFromCard, scrapeNeuchatelVinsTerroir, parseLanterneDate, parseLanterneMagiqueClub, parsePetiteLanterne, lanterneMagiqueEvents, petiteLanterneEvents, scrapeLanterneMagique, parseQuicksiteDateHolder, quicksiteWindowQuery, extractQuicksiteListings, parseQuicksiteMeta, parseQuicksiteDetail, lucensEventFromListing, scrapeLucens, parseExploritDateLine, extractExploritListings, parseExploritDetail, exploritEventFromListing, parseExploritCampPeriods, exploritCampEvents, scrapeExplorit };
+module.exports = { parseFrenchDate, parseInfomaniakDateRange, normalizeEvent, rejectionReason, scoreEvent, scoreEventStage1, listingView, isDataPoor, isEnrichableUrl, extractDetailFields, mergeEnrichment, selectPromising, enrichPromisingCandidates, TWO_STAGE_CONFIG, telegramSummary, eventReviewQueue, shortlistedRecommendations, isEvergreenEvent, isFridayEveningEvent, windowFriday, nextWeekendWindow, DIGEST_SIZE, TASTE_CONFIG, eventSignature, tasteSignals, applyTasteCuration, loadShownState, shownSignaturesWithin, recordShownEvents, loadTasteFeedback, feedbackAdjustment, SHOWN_STATE_FILE, TASTE_FEEDBACK_FILE, canonicalRecommendationPool, loadManualJohanEvents, loadPrioritizedSourceCandidates, extractGrandsonCalendarOccurrences, parseGrandsonDetail, scrapeGrandson, scrapeYverdon, buildGeocityEvent, parseEmoiEvent, scrapeEmoi, yverdonVilleEventUrl, scrapeYverdonVille, scrapeInfomaniakYverdon, extractAgendaChProfiles, scrapeAgendaCh, extractLaDeriveeApiToken, parseLaDeriveeEvent, scrapeLaDerivee, parseOrbeEvent, scrapeOrbe, extractVallorbeListings, parseVallorbeDetail, parseVallorbeConditions, parseVallorbeStructured, vallorbeFallbackEvent, parseVallorbeEndTime, parseVallorbeDateTime, scrapeVallorbe, extractSainteCroixListings, parseSainteCroixDetail, parseSainteCroixDateTime, sainteCroixFallbackEvent, iwebRangeUrl, fetchDetailsBatched, scrapeSainteCroix, parseChampventDateRanges, extractChampventNewsListings, extractChampventManifestationRows, parseChampventNewsDetail, scrapeChampvent, extractEchallensListings, parseEchallensDetail, scrapeEchallens, extractEchallensTourismeListings, parseEchallensTourismeDateRange, inferYearForDayMonth, parseEchallensTourismeDetail, fetchEchallensTourismeDetails, scrapeEchallensTourisme, extractTempsLibreListings, parseTempsLibreDetail, scrapeTempsLibre, extractTheatreDuPassageFamilyListings, parseTheatreDuPassageDetail, scrapeTheatreDuPassage, extractTheatreBennoBessonListings, scrapeTheatreBennoBesson, parseEchandoleDateText, extractEchandoleListings, parseEchandoleDetail, scrapeEchandole, extractLeProgrammeVaudListings, parseLeProgrammeVaudDetail, scrapeLeProgrammeVaudKids, extractNeuchatelVilleListings, parseNeuchatelVilleDetail, scrapeNeuchatelVille, extractLePommierListings, parseLePommierDetail, scrapeLePommier, avenchesDateToIso, parseAvenchesEvent, scrapeAvenches, parseValleeDeJouxEvent, scrapeValleeDeJoux, parseFribourgHoraire, fribourgCity, parseFribourgDetail, scrapeFribourgTerroir, parsePayerneDateSentence, extractPayerneCards, scrapePayerne, parseVullyListingDate, extractVullyListings, assignVullyYears, scrapeVully, murtenMoratEventUrl, parseMurtenDetailTime, extractMurtenListings, parseMurtenDetail, scrapeMurtenMorat, chavornayEventUrl, parseChavornayDetailTime, extractChavornayListings, parseChavornayDetail, scrapeChavornay, parseLaSaugeDateLine, extractLaSaugeListings, assignLaSaugeYears, scrapeLaSauge, parseParcJuraVaudoisDate, parseParcJuraVaudoisTime, extractParcJuraVaudoisListings, assignParcJuraVaudoisYears, parseParcJuraVaudoisDetail, scrapeParcJuraVaudois, champPittetIsoDate, extractChampPittetListings, parseChampPittetDetail, scrapeChampPittet, ovvInferYear, ovvCityFromAddress, ovvEventId, extractOvvListings, ovvUtcToZurichIso, parseOvvDetail, ovvPrice, ovvEventFromListing, scrapeOvv, parseBuskersEditions, scrapeBuskers, parseNeuchatelStreetFoodInfo, scrapeNeuchatelStreetFood, castrumUtcToZurichIso, extractCastrumListings, castrumEventFromRow, scrapeCastrum, parseMaisonAilleursSlugDate, maisonAilleursLead, maisonAilleursTime, maisonAilleursAgeText, maisonAilleursPrice, maisonAilleursEventFromRecord, scrapeMaisonAilleurs, lateniumLead, lateniumTime, lateniumPrice, lateniumAgeText, lateniumEventFromRecord, scrapeLatenium, haversineKm, extractJ3lFeatures, j3lScopedRows, j3lIsoDate, j3lEventFromRow, scrapeJ3l, parseGrandsonChateauDates, parseGrandsonChateauTime, extractGrandsonChateauListings, parseGrandsonChateauDetail, grandsonChateauEventsFromListing, scrapeGrandsonChateau, parseMuseeYverdonDate, extractMuseeYverdonListings, parseMuseeYverdonDetail, museeYverdonEventsFromListing, scrapeMuseeYverdon, parseBibliothequeYverdonTitleDate, extractBibliothequeYverdonListings, parseBibliothequeYverdonDetail, bibliothequeYverdonEventFromListing, scrapeBibliothequeYverdon, extractSunsetJazzDays, sunsetJazzEventFromDay, scrapeSunsetJazz, laSarrazDayFromDetails, laSarrazPrice, parseLaSarrazEvent, scrapeChateauLaSarraz, parsePomyEvent, scrapePomy, parseChamblonEvent, scrapeChamblon, parseMathodEvent, scrapeMathod, extractCossonayListings, cossonaySummaryTimes, parseJEventsDetail, parseCossonayDetail, scrapeCossonay, scrapeJEventsCommune, parseFontainesDetail, scrapeFontaines, parseEventonJsonLdDate, valDeTraversCity, extractValDeTraversListings, valDeTraversEventFromRow, fetchValDeTraversTypes, scrapeValDeTravers, vaudfamilleDateParam, parseVaudfamilleLastPage, extractVaudfamilleListings, vaudfamilleEventFromListing, scrapeVaudfamille, cacyInferYear, parseCacyDateLine, extractCacyListings, parseCacyDetail, cacyEventFromListing, scrapeCacy, laMariveDateToIso, extractLaMariveListings, parseLaMariveDetail, laMariveEventFromListing, scrapeLaMarive, vaudTourismeMapIndex, parseVaudEventCards, collapseDateRuns, vaudTourismeCity, vaudTourismeEventsFromGroup, scrapeVaudTourisme, parseTerreNatureDateRange, terreNatureLocation, terreNatureWithinScope, terreNaturePractical, extractTerreNatureDetailFields, terreNatureEventFromDetail, scrapeTerreNature, isAdultAlcoholFocused, parseNeuchatelVinsTerroirDate, neuchatelVinsTerroirPlace, neuchatelVinsTerroirPractical, extractNeuchatelVinsTerroirCards, neuchatelVinsTerroirEventFromCard, scrapeNeuchatelVinsTerroir, parseLanterneDate, parseLanterneMagiqueClub, parsePetiteLanterne, lanterneMagiqueEvents, petiteLanterneEvents, scrapeLanterneMagique, parseQuicksiteDateHolder, quicksiteWindowQuery, extractQuicksiteListings, parseQuicksiteMeta, parseQuicksiteDetail, lucensEventFromListing, scrapeLucens, romainmotierDate, extractRomainmotierListings, romainmotierEventFromListing, scrapeRomainmotier, parseExploritDateLine, extractExploritListings, parseExploritDetail, exploritEventFromListing, parseExploritCampPeriods, exploritCampEvents, scrapeExplorit };
