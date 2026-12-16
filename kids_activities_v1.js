@@ -3847,8 +3847,19 @@ const TASTE_CONFIG = {
   evergreenMalus: -12,    // permanent/recurring exhibit
   noveltyBonus: 8,        // dated one-off happening in the target window
   positiveBonus: 8,       // festivals, fêtes, terroir, plein-air, nature/animaux/science
+  andyInterestBonus: 18,  // Johan 2026-12-15/16: échecs, jeux de société/plateau, loto, robotique, DIY (Andy)
+  andyInterestEveningMalus: -70, // ...mais jamais signalés s'ils ont lieu en soirée (dès 17h) → sous le seuil 60
   repeatWindowDays: 56    // don't re-propose something shown within this many days
 };
+const ANDY_INTEREST_EVENING_FROM_HOUR = 17;
+const LOTO_MAX_KM = 12; // Johan 2026-12-16: loto signalé seulement très près (région Grandson)
+const LOTO_RE = /\bloto\b|\bbingo\b/;
+const ANDY_INTEREST_RE = /\bechecs\b|\bchess\b|jeux? de societe|jeux? de plateau|soirees? jeux|apres-midi jeux|ludotheque|\bloto\b|\bbingo\b|robotique|\brobots?\b|thymio|\blego\b|bricolage|\bdiy\b|do it yourself|fablab|makerspace|programmation|electronique|impression 3d|\bscratch\b|steam\b|fabrica/;
+function isEveningStart(e) {
+  const m = String((e && e.startDate) || '').match(/T(\d{2}):/);
+  if (m && Number(m[1]) >= ANDY_INTEREST_EVENING_FROM_HOUR) return true;
+  return /\bsoiree\b/.test(normForMatch(`${(e && e.title) || ''}`));
+}
 
 const STATE_DIR = path.join(__dirname, 'automation', 'state');
 const SHOWN_STATE_FILE = path.join(STATE_DIR, 'shown-events.json');
@@ -3905,6 +3916,18 @@ function tasteSignals(e, window) {
   if (/festival|f[êe]te|fete (de|du|des|au|villageoise)|kermesse|benichon|terroir|marche (artisanal|de noel|du terroir|paysan)|open ?air|plein air/.test(hay)
       || tags.has('animals') || tags.has('science') || tags.has('nature') || tags.has('water')) {
     delta += TASTE_CONFIG.positiveBonus; flags.push('taste-fit'); reasons.push('festival/terroir/nature-science');
+  }
+  // Johan 2026-12-15/16: intérêts d'Andy (échecs, jeux de plateau/société, loto, robotique, DIY).
+  // À surveiller en journée ; jamais signalés quand ils ont lieu en soirée.
+  if (ANDY_INTEREST_RE.test(hay)) {
+    const km = estimateDistanceKm(e);
+    if (LOTO_RE.test(hay) && (km == null || km > LOTO_MAX_KM)) {
+      delta += TASTE_CONFIG.andyInterestEveningMalus; flags.push('loto-too-far'); reasons.push(`loto hors région Grandson (> ${LOTO_MAX_KM} km, non signalé)`);
+    } else if (isEveningStart(e)) {
+      delta += TASTE_CONFIG.andyInterestEveningMalus; flags.push('andy-interest-evening'); reasons.push('intérêt Andy mais en soirée (non signalé)');
+    } else {
+      delta += TASTE_CONFIG.andyInterestBonus; flags.push('andy-interest'); reasons.push('échecs/jeux/robotique/DIY (Andy)');
+    }
   }
   return { delta, flags, reasons };
 }
@@ -10918,6 +10941,19 @@ async function runFixtureTests() {
     assert(!noel.flags.includes('religious'), 'festive event at a church is not penalised as religious');
     const senior = tasteSignals(normalizeEvent({ source: 's', title: 'Après-midi découverte sportive Pro Senectute', startDate: '2026-08-23' }), win);
     assert(senior.flags.includes('seniors') && senior.delta <= -30, `seniors event should be near-excluded, got ${senior.delta}`);
+    // Andy's interests (2026-12-16): boosted by day, never flagged in the evening.
+    const chessDay = tasteSignals(normalizeEvent({ source: 's', title: 'Initiation aux échecs pour enfants', startDate: '2026-08-23T14:00:00+02:00' }), win);
+    assert(chessDay.flags.includes('andy-interest') && chessDay.delta > 0, 'daytime chess initiation gets the Andy interest bonus');
+    const gamesEve = tasteSignals(normalizeEvent({ source: 's', title: 'Soirée-jeux de société', startDate: '2026-08-23T19:30:00+02:00' }), win);
+    assert(gamesEve.flags.includes('andy-interest-evening') && gamesEve.delta <= -40, 'evening board-game event is pushed under the 60 gate');
+    const lotoEve = tasteSignals(normalizeEvent({ source: 's', title: 'Loto des Fêtes', city: 'Grandson', locationText: 'Grandson', startDate: '2026-08-23T20:00:00+02:00' }), win);
+    assert(lotoEve.flags.includes('andy-interest-evening'), 'evening loto is not signalled');
+    const lotoFar = tasteSignals(normalizeEvent({ source: 'echallens', title: 'Loto de Noël', city: 'Echallens', locationText: 'Echallens', startDate: '2026-08-23T14:00:00+02:00' }), win);
+    assert(lotoFar.flags.includes('loto-too-far'), 'loto far from Grandson is not signalled');
+    const lotoNear = tasteSignals(normalizeEvent({ source: 'grandson', title: 'Loto des enfants', city: 'Grandson', locationText: 'Grandson', startDate: '2026-08-23T14:00:00+02:00' }), win);
+    assert(lotoNear.flags.includes('andy-interest') && !lotoNear.flags.includes('loto-too-far'), 'daytime loto in Grandson region is boosted');
+    const roboDay = tasteSignals(normalizeEvent({ source: 's', title: 'Atelier robotique Thymio', startDate: '2026-08-23T10:00:00+02:00' }), win);
+    assert(roboDay.flags.includes('andy-interest'), 'daytime robotics workshop gets the bonus');
     const walk = tasteSignals(normalizeEvent({ source: 's', title: 'Balades découverte de Môtiers', startDate: '2026-08-23' }), win);
     assert(walk.flags.includes('generic-walk'), 'generic walk should carry the generic-walk flag');
     const festival = tasteSignals(normalizeEvent({ source: 's', title: 'Fête de la préhistoire — atelier enfants', startDate: '2026-08-23' }), win);

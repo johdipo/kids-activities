@@ -58,6 +58,12 @@ famille réel et écrit un « pourquoi » par event. Coût borné (~18 events). 
 obligatoire** : toute erreur/timeout/limite modèle garde l'ordre déterministe (le digest ne casse jamais).
 Désactivable ponctuellement avec `KA_RERANK=0`. Aucun modèle n'est hardcodé (hérite du défaut OpenClaw).
 
+## Intérêts d'Andy (2026-12-16)
+Échecs, jeux de société/plateau, loto, robotique, DIY : bonus +18 en journée. Dès 17h (ou « soirée »
+dans le titre) : malus -70 → jamais signalé. Loto : signalé seulement s'il est très proche
+(région Grandson, ≤ 12 km), sinon écarté. Code : `tasteSignals` (`ANDY_INTEREST_RE`, `LOTO_MAX_KM`)
+et prompt du re-rank LLM.
+
 ## Historique des retours bruts
 - 2026-10-08 (Johan, via feedback CLI) : 👎 «visite du temple» (-25) — nul, ne mérite pas la 1re place; religieux non festif
 - 2026-09-26 (Johan, via feedback CLI) : 👍 «cirque» (+12) — Grand Village / cirque d'Yverdon 26.09: c'était top

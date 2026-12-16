@@ -60,6 +60,7 @@ function buildPrompt(candidates, window) {
     "- Déprioriser l'ART (expos d'art, vernissages, ateliers purement artistiques) sauf angle enfant/famille marqué.",
     "- Déprioriser les BALADES / VISITES GUIDÉES génériques sans accroche forte.",
     "- Écarte le civique/administratif (conseils, votations) et le passe-partout.",
+    "- Andy adore les échecs, les jeux de société/plateau, la robotique et le DIY : bonifie-les en journée ; écarte-les (keep=false) s'ils ont lieu en soirée (dès 17h). Loto : seulement s'il est en journée ET très proche (région Grandson, ≤ 12 km), sinon écarte.",
     "- Champ-Pittet (Pro Natura) : correct mais jamais en tête, jamais chaque semaine.",
     "",
     `Fenêtre cible : ${win}. Voici les ${candidates.length} candidats pré-filtrés (déjà valides âge/date/distance) :`,
