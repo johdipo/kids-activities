@@ -3897,7 +3897,7 @@ function tasteSignals(e, window) {
   if (!festiveHook && /\btemple\b|\beglise\b|\bchapelle\b|cathedrale|\bculte\b|\bmesse\b|paroiss|celebration|oecumeni|\bpriere|recueillement|evangeli|\bbible|catechis|louange|\bthe chosen\b/.test(hay)) {
     delta += TASTE_CONFIG.religiousMalus; flags.push('religious'); reasons.push('religieux (non festif)');
   }
-  if (/pro senectute|\bseniors?\b|\baine(e)?s\b|troisieme age|\b(60|65)\s?\+/.test(hay)) {
+  if (/pro senectute|\bseniors?\b|\baine(e)?s\b|troisieme age|\b(55|60|65)\s?\+/.test(hay)) {
     delta += TASTE_CONFIG.seniorMalus; flags.push('seniors'); reasons.push('public seniors');
   }
   if (!childCentric && /vernissage|exposition d[ '’]?art|expo d[ '’]?art|galerie d[ '’]?art|\bpeinture\b|\bsculpture\b|arts? plastiques|aquarelle|art contemporain|finissage/.test(hay)) {
@@ -3919,9 +3919,9 @@ function tasteSignals(e, window) {
   }
   // Johan 2026-12-15/16: intérêts d'Andy (échecs, jeux de plateau/société, loto, robotique, DIY).
   // À surveiller en journée ; jamais signalés quand ils ont lieu en soirée.
-  if (ANDY_INTEREST_RE.test(hay)) {
+  if (ANDY_INTEREST_RE.test(normForMatch(`${e.title || ''} ${(e.tags || []).join(' ')}`))) { // titre/tags seulement: évite les faux positifs de description
     const km = estimateDistanceKm(e);
-    if (LOTO_RE.test(hay) && (km == null || km > LOTO_MAX_KM)) {
+    if (LOTO_RE.test(normForMatch(e.title || '')) && (km == null || km > LOTO_MAX_KM)) {
       delta += TASTE_CONFIG.andyInterestEveningMalus; flags.push('loto-too-far'); reasons.push(`loto hors région Grandson (> ${LOTO_MAX_KM} km, non signalé)`);
     } else if (isEveningStart(e)) {
       delta += TASTE_CONFIG.andyInterestEveningMalus; flags.push('andy-interest-evening'); reasons.push('intérêt Andy mais en soirée (non signalé)');
