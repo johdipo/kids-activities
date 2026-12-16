@@ -3854,7 +3854,7 @@ const TASTE_CONFIG = {
 const ANDY_INTEREST_EVENING_FROM_HOUR = 17;
 const LOTO_MAX_KM = 12; // Johan 2026-12-16: loto signalé seulement très près (région Grandson)
 const LOTO_RE = /\bloto\b|\bbingo\b/;
-const ANDY_INTEREST_RE = /\bechecs\b|\bchess\b|jeux? de societe|jeux? de plateau|soirees? jeux|apres-midi jeux|ludotheque|\bloto\b|\bbingo\b|robotique|\brobots?\b|thymio|\blego\b|bricolage|\bdiy\b|do it yourself|fablab|makerspace|programmation|electronique|impression 3d|\bscratch\b|steam\b|fabrica/;
+const ANDY_INTEREST_RE = /\bechecs\b|\bchess\b|jeux? de societe|jeux? de plateau|soirees? jeux|apres-midi jeux|ludotheque|\bloto\b|\bbingo\b|pokemon|jeux? de cartes|robotique|\brobots?\b|thymio|\blego\b|bricolage|\bdiy\b|do it yourself|fablab|makerspace|programmation|electronique|impression 3d|\bscratch\b|steam\b|fabrica/;
 function isEveningStart(e) {
   const m = String((e && e.startDate) || '').match(/T(\d{2}):/);
   if (m && Number(m[1]) >= ANDY_INTEREST_EVENING_FROM_HOUR) return true;
